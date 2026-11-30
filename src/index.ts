@@ -209,7 +209,11 @@ export default Plugin.define({
               primary = true
             }
             if (!primary) continue
+            // no banner without a real handoff on disk: a stale flag from another
+            // project must not send every new session chasing an empty file
             const file = stateFile(ctx, state.scope, HANDOFF_FILE)
+            const handoff = readIfExists(file)
+            if (!handoff || !handoff.trim()) continue
             await ctx.session.synthetic({
               sessionID: id,
               text: `Pending ${state.handoffReason ?? "drain"} handoff at ${file}. Run /resume to load it.`,

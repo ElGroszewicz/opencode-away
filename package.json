@@ -9,7 +9,7 @@
     ".": "./index.ts"
   },
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test"
   },
   "peerDependencies": {
     "@opencode/plugin": "^2.4.0"

@@ -16,7 +16,12 @@ export interface AwayState {
   handoffReason: "drain" | "away" | null
 }
 
-export const STATE_KEY = "away:state"
+// ctx.storage is one global kv namespace shared by every project: scope the key
+// by project id or one repo's away/drain state leaks into every other session.
+export function stateKey(ctx: any): string {
+  const projectID = ctx.location?.project?.id ?? "unknown"
+  return `away:${projectID}:state`
+}
 export const QUESTIONS_FILE = "questions.md"
 export const MANUAL_FILE = "manual-tasks.md"
 export const HANDOFF_FILE = "handoff.md"
@@ -38,7 +43,7 @@ export function defaultState(scope: Scope = "global"): AwayState {
 export async function loadState(ctx: any): Promise<AwayState> {
   let saved: Partial<AwayState> | null = null
   try {
-    saved = await ctx.storage.get(STATE_KEY)
+    saved = await ctx.storage.get(stateKey(ctx))
   } catch {
     saved = null
   }
@@ -46,7 +51,7 @@ export async function loadState(ctx: any): Promise<AwayState> {
 }
 
 export function saveState(ctx: any, state: AwayState): Promise<void> {
-  return ctx.storage.set(STATE_KEY, state)
+  return ctx.storage.set(stateKey(ctx), state)
 }
 
 // global: ~/.config/opencode/away-state/<project-id>/  |  project: <workspace>/.opencode/away-state/

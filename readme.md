@@ -56,7 +56,10 @@ no config entry needed).
 ## State
 
 - Machine state (`mode`, `scope`, `sessionID`, `turns`, `lastPromptAt`,
-  `pendingHandoff`, `handoffReason`): `ctx.storage` key `away:state`, plugin-scoped.
+  `pendingHandoff`, `handoffReason`): `ctx.storage` key `away:<project-id>:state`.
+  `ctx.storage` is ONE global kv namespace for the plugin, so the project id in
+  the key is the only isolation — without it one repo's draining state leaked a
+  bogus banner into every new session of every project.
 - Files: global `~/.config/opencode/away-state/<project-id>/`, project
   `<workspace>/.opencode/away-state/`. All writes are temp-file + `rename`.
 - `handoff.md` is YAML frontmatter + bullets (< 600 chars), never prose.
@@ -94,7 +97,8 @@ files or `GET /api/command --param "location[directory]=<dir>"` as the load chec
 ## Tests
 
 ```
-node --test test/away.test.ts     # 7 tests: atomic write, bullets, handoff, next-step
+node --test test/away.test.ts         # 8 tests: atomic write, bullets, handoff, next-step, project scoping
+node --test test/integration.test.ts  # 2 tests: /away -> /drain round-trip on a fake ctx, banner gate
 ```
 
 ## Known limits
@@ -102,6 +106,9 @@ node --test test/away.test.ts     # 7 tests: atomic write, bullets, handoff, nex
 - `shortcut: drain does not capture mid-task intent; run /drain --note (one capped
   turn) or keep progress notes in away mode. Upgrade: hook session.compaction and
   write its summary into handoff.md.
-- `shortcut: state lives in ctx.storage, which is plugin-scoped and per-location;
-  cross-location moves (same repo, different path) get a fresh state. Upgrade: key
-  state by `ctx.location.project.id` on disk.
+- `shortcut: the project id in the storage key comes from ctx.location.project.id,
+  which changes when a directory becomes a git repo (path hash -> repo-root hash);
+  that project starts from a fresh state. Upgrade: migrate on id change.
+- `shortcut: the pending-handoff banner fires on session.created until /resume
+  consumes the flag; a handoff nobody resumes re-banners every new session of that
+  project (gated on the file existing, never empty). Upgrade: expire after N sessions.

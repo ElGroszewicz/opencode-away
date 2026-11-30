@@ -12,6 +12,7 @@ import {
   readIfExists,
   saveState,
   stateDir,
+  stateKey,
   writeAtomic,
 } from "../src/state.ts"
 import { renderHandoff, setNextStep } from "../src/drain.ts"
@@ -47,6 +48,19 @@ test("scope resolves global vs project dirs", () => {
   const ctx = fakeCtx(new Map())
   assert.equal(stateDir(ctx, "project"), path.join(tmp, ".opencode", "away-state"))
   assert.ok(stateDir(ctx, "global").endsWith(path.join("opencode", "away-state", "abc123")))
+})
+
+test("state is scoped per project: one repo's draining never reaches another", async () => {
+  const store = new Map<string, unknown>()
+  const a = fakeCtx(store)
+  const b = { ...fakeCtx(store), location: { directory: tmp, project: { id: "zzz999" } } }
+  await saveState(a, { ...defaultState(), mode: "draining", pendingHandoff: true, handoffReason: "drain" })
+  assert.equal((await loadState(a)).mode, "draining")
+  // project b reads its own key: idle, and no pending handoff to chase
+  assert.equal((await loadState(b)).mode, "idle")
+  assert.equal((await loadState(b)).pendingHandoff, false)
+  assert.notEqual(stateKey(a), stateKey(b))
+  assert.match(stateKey(a), /^away:abc123:state$/)
 })
 
 test("atomic write leaves no temp file and survives re-read", () => {
