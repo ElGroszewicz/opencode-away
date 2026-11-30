@@ -1,0 +1,17 @@
+{
+  "name": "opencode-away",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Away / back / drain lifecycle plugin for OpenCode v2: unattended continuation, deferred human-only work, zero-token drain snapshots.",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.4.0"
+  }
+}
