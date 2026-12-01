@@ -81,10 +81,12 @@ reload kills the old loop instead of leaving it running beside the new one.
 
 ## Away-mode rules
 
-AWAY_RULES (injected on `/away`) forbid spawning subagents or new sessions: unattended
-sessions that create sessions multiply the work. `/away` also refuses while another
-live session of the same project is away (a dead previous session hands over), so one
-project has exactly one away session and one shared state row.
+AWAY_RULES (injected on `/away`) add exactly one rule: never stop to wait for the user.
+Blockers go to `away_defer_question` and the turn ends only with the literal reply
+`AWAY: idle`. The plugin has no opinion on how the work is done — dispatch, subagents,
+commits and tree state stay with the project contract. `/away` refuses while another live
+session of the same project is away (a dead previous session hands over): that is state
+hygiene, since one project shares one state row, not a workflow rule.
 
 ## Smoke test (how this was verified)
 
@@ -123,6 +125,6 @@ node --test test/integration.test.ts  # 4 tests: /away -> /drain round-trip, ban
 - `shortcut: the project id in the storage key comes from ctx.location.project.id,
   which changes when a directory becomes a git repo (path hash -> repo-root hash);
   that project starts from a fresh state. Upgrade: migrate on id change.
-- `shortcut: the away rules forbid subagents, so away mode does independent work
-  inline instead of dispatching rounds. Upgrade: a dispatch tool that reports back
-  into the same away session.
+- `shortcut: one project shares one state row, so /away in a second live session is
+  refused instead of cross-injecting. Upgrade: per-session state with a project-level
+  coordinator that owns continuation.

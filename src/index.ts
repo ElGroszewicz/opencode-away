@@ -18,12 +18,11 @@ import {
 import { writeHandoff } from "./drain.ts"
 import { registerTools } from "./tools.ts"
 
-const AWAY_RULES = `AWAY MODE active. Work continuously; never wait for the user.
-- Unblocked task? Do it. No permission requests, no plan confirmations, no "shall I".
+const AWAY_RULES = `AWAY MODE active. The only rule this mode adds: never stop to wait for the user.
+- Unblocked task? Do it. Do not ask, do not confirm plans, do not request permission.
 - Blocker, ambiguity, product decision, manual QA, missing secret? Call away_defer_question (complexity "simple" or "manual_task") and take the next unblocked task.
-- Do not spawn subagents or new sessions: unattended sessions that create sessions are the bug this mode exists to avoid.
-- Keep commits per concern, leave the tree green.
-- End a turn only when no unblocked task remains; then reply exactly: AWAY: idle`
+- End a turn only when no unblocked task remains; then reply exactly: AWAY: idle
+- Everything else follows the project contract: this mode changes only when you stop for the user.`
 
 const CONTINUE = `Continue away mode: take the next unblocked task. If none remains, reply exactly: AWAY: idle`
 
