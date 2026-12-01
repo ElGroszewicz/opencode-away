@@ -6,10 +6,14 @@ import test from "node:test"
 
 import {
   appendBullet,
+  defaultHandoff,
   defaultState,
+  handoffKey,
   listCount,
+  loadHandoff,
   loadState,
   readIfExists,
+  saveHandoff,
   saveState,
   stateDir,
   stateKey,
@@ -28,39 +32,49 @@ const fakeCtx = (store: Map<string, unknown>) => ({
 
 test("state defaults when storage is empty or throws", async () => {
   const ctx = fakeCtx(new Map())
-  assert.deepEqual(await loadState(ctx), defaultState())
+  assert.deepEqual(await loadState(ctx, "ses_x"), defaultState())
 
   const broken = { storage: { get: async () => { throw new Error("boom") } } }
-  assert.equal((await loadState(broken)).mode, "idle")
+  assert.equal((await loadState(broken, "ses_x")).mode, "idle")
 })
 
 test("state round-trips through storage", async () => {
   const store = new Map<string, unknown>()
   const ctx = fakeCtx(store)
-  await saveState(ctx, { ...defaultState("project"), mode: "away", turns: 3 })
-  const loaded = await loadState(ctx)
+  await saveState(ctx, "ses_x", { ...defaultState(), mode: "away", turns: 3 })
+  const loaded = await loadState(ctx, "ses_x")
   assert.equal(loaded.mode, "away")
   assert.equal(loaded.turns, 3)
-  assert.equal(loaded.scope, "project")
 })
 
-test("scope resolves global vs project dirs", () => {
-  const ctx = fakeCtx(new Map())
-  assert.equal(stateDir(ctx, "project"), path.join(tmp, ".opencode", "away-state"))
-  assert.ok(stateDir(ctx, "global").endsWith(path.join("opencode", "away-state", "abc123")))
-})
-
-test("state is scoped per project: one repo's draining never reaches another", async () => {
+test("state is scoped per session: one session's away never reaches another", async () => {
   const store = new Map<string, unknown>()
   const a = fakeCtx(store)
-  const b = { ...fakeCtx(store), location: { directory: tmp, project: { id: "zzz999" } } }
-  await saveState(a, { ...defaultState(), mode: "draining", pendingHandoff: true, handoffReason: "drain" })
-  assert.equal((await loadState(a)).mode, "draining")
-  // project b reads its own key: idle, and no pending handoff to chase
-  assert.equal((await loadState(b)).mode, "idle")
-  assert.equal((await loadState(b)).pendingHandoff, false)
-  assert.notEqual(stateKey(a), stateKey(b))
-  assert.match(stateKey(a), /^away:abc123:state$/)
+  await saveState(a, "ses_a", { ...defaultState(), mode: "draining", turns: 2 })
+  assert.equal((await loadState(a, "ses_a")).mode, "draining")
+  // same project, other session: its own row, idle
+  assert.equal((await loadState(a, "ses_b")).mode, "idle")
+  assert.equal((await loadState(a, "ses_b")).turns, 0)
+  assert.notEqual(stateKey(a, "ses_a"), stateKey(a, "ses_b"))
+  assert.match(stateKey(a, "ses_a"), /^away:ses_a:state$/)
+})
+
+test("handoff mailbox defaults and round-trips", async () => {
+  const ctx = fakeCtx(new Map())
+  assert.deepEqual(await loadHandoff(ctx), defaultHandoff())
+  await saveHandoff(ctx, { pending: true, reason: "drain", bannerSent: false })
+  const loaded = await loadHandoff(ctx)
+  assert.equal(loaded.pending, true)
+  assert.equal(loaded.reason, "drain")
+  assert.match(handoffKey(ctx), /^away:abc123:handoff$/)
+})
+
+test("state dir is one fixed home under the project id", () => {
+  const ctx = fakeCtx(new Map())
+  const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config")
+  assert.equal(stateDir(ctx), path.join(base, "opencode", "away-state", "abc123"))
+  // nothing is written inside the workspace
+  assert.ok(!stateDir(ctx).startsWith(tmp))
 })
 
 test("atomic write leaves no temp file and survives re-read", () => {
@@ -80,9 +94,10 @@ test("bullets append with a header and count", () => {
 })
 
 test("handoff is terse and carries branch + dirty files", () => {
-  const state = { ...defaultState(), mode: "draining" as const, handoffReason: "drain" as const, turns: 7 }
+  const state = { ...defaultState(), mode: "draining" as const, turns: 7 }
   const text = renderHandoff(
     state,
+    "drain",
     {
       branch: "main",
       dirty: [{ file: "src/a.ts", status: "modified", additions: 2, deletions: 1 }],

@@ -36,16 +36,17 @@ Per project (`.opencode/plugins/away/` — copy `index.ts` + `src/` there; auto-
 no config entry needed).
 
 `options`: `maxTurns` (default 40), `cooldownMs` (default 3000), `stopCommand`
-(default `loop-stop`), `scope` (`global` | `project`).
+(default `loop-stop`). There is no scope option: every command applies only to the
+session it was run in.
 
 ## Commands
 
 | Command | Effect |
 |---|---|
-| `/away [project\|--local]` | Away mode on: rules injected (`AWAY MODE active…`), blockers go to `away_defer_question`, turn ends only with the literal reply `AWAY: idle`. `project`/`--local` switches state scope to `<workspace>/.opencode/away-state/`. |
-| `/back` | Interactive mode: clears away flags, queues a ≤8-line debrief + counts of deferred questions and manual tasks. |
-| `/drain [--note]` | Freezes state first (`mode: draining`, `pendingHandoff: true`), then calls the foreign stop command **only if registered** (unknown names make the server start a turn and hang drain), then writes `handoff.md` from `ctx.vcs` + `ctx.worktree` — 0 model turns. `--note` queues one terse turn that calls `away_next_step`. |
-| `/resume` | Queues the handoff content into the session and clears `pendingHandoff`. |
+| `/away` | Away mode on **for this session**: rules injected (`AWAY MODE active…`), blockers go to `away_defer_question`, turn ends only with the literal reply `AWAY: idle`. |
+| `/back` | Interactive mode: clears this session's away flag, queues a ≤8-line debrief + counts of deferred questions and manual tasks. |
+| `/drain [--note]` | Freezes this session first (`mode: draining`), then calls the foreign stop command **only if registered** (unknown names make the server start a turn and hang drain), then writes `handoff.md` from `ctx.vcs` + `ctx.worktree` — 0 model turns. `--note` queues one terse turn that calls `away_next_step`. |
+| `/resume` | Queues the handoff content into the session it ran in and clears the pending flag. |
 
 ## Tools
 
@@ -55,38 +56,42 @@ no config entry needed).
 
 ## State
 
-- Machine state (`mode`, `scope`, `sessionID`, `turns`, `lastPromptAt`,
-  `pendingHandoff`, `handoffReason`, `bannerSent`): `ctx.storage` key
-  `away:<project-id>:state`.
-  `ctx.storage` is ONE global kv namespace for the plugin, so the project id in
-  the key is the only isolation — without it one repo's draining state leaked a
-  bogus banner into every new session of every project.
+- Machine state (`mode`, `since`, `turns`, `lastPromptAt`): `ctx.storage` key
+  `away:<session-id>:state`. **Session-scoped**: `/away` in one session cannot
+  move another session's mode, and two sessions of one project may both be away.
+- Handoff mailbox (`pending`, `reason`, `bannerSent`): `ctx.storage` key
+  `away:<project-id>:handoff` — the one project-level fact, because a handoff
+  drained in one session is resumed in a later one.
 - One more kv key, `away:<project-id>:lastEvent`, holds the last handled event
   id: a plugin reload leaves the previous instance's loop subscribed, and without
   the guard two loops answered one event with two prompts.
-- Files: global `~/.config/opencode/away-state/<project-id>/`, project
-  `<workspace>/.opencode/away-state/`. All writes are temp-file + `rename`.
+- Files: `~/.config/opencode/away-state/<project-id>/` only — one fixed home,
+  nothing is written inside the workspace. All writes are temp-file + `rename`.
 - `handoff.md` is YAML frontmatter + bullets (< 600 chars), never prose.
 
 ## Continuation loop
 
 Subscribes to `session.execution.succeeded` (v2 `session.idle` is unreliable; one
-observation: `session.idle` never fired, `session.execution.succeeded` did). Continues
-only when the saved state is `away` for that exact session, `cooldownMs` elapsed and
-`turns < maxTurns`; at the cap it drops to `back` and posts a synthetic notice.
-On `session.created` with `pendingHandoff`, primary sessions only (`parentID` absent)
-get a synthetic banner pointing at `handoff.md` — once per drain, then `/resume` is
-explicit. The subscription carries an AbortSignal aborted by setup's cleanup, so a
-reload kills the old loop instead of leaving it running beside the new one.
+observation: `session.idle` never fired, `session.execution.succeeded` did). The
+state key is the event's session id, so a continuation can only ever reach the
+session that ran `/away`: `cooldownMs` elapsed and `turns < maxTurns`, else it
+drops to `back` and posts a synthetic notice. The subscription carries an
+AbortSignal aborted by setup's cleanup, so a reload kills the old loop instead of
+leaving it running beside the new one.
+
+On `session.created` with a pending handoff, primary sessions only (`parentID`
+absent, and the event's `projectID`/`location` matching this instance's own) get
+one synthetic banner pointing at `handoff.md`; then `/resume` is explicit. The
+location check matters: the event bus is not location-scoped, and before it one
+new session collected a banner from every stale plugin instance, each naming its
+own project's handoff.
 
 ## Away-mode rules
 
 AWAY_RULES (injected on `/away`) add exactly one rule: never stop to wait for the user.
 Blockers go to `away_defer_question` and the turn ends only with the literal reply
 `AWAY: idle`. The plugin has no opinion on how the work is done — dispatch, subagents,
-commits and tree state stay with the project contract. `/away` refuses while another live
-session of the same project is away (a dead previous session hands over): that is state
-hygiene, since one project shares one state row, not a workflow rule.
+commits and tree state stay with the project contract.
 
 ## Smoke test (how this was verified)
 
@@ -112,9 +117,10 @@ files or `GET /api/command --param "location[directory]=<dir>"` as the load chec
 ## Tests
 
 ```
-node --test test/away.test.ts         # 8 tests: atomic write, bullets, handoff, next-step, project scoping
-node --test test/integration.test.ts  # 4 tests: /away -> /drain round-trip, banner gate + once,
-                                      #   one continuation per event, one away session per project
+node --test test/away.test.ts         # 9 tests: atomic write, bullets, handoff, next-step, session scoping
+node --test test/integration.test.ts  # 6 tests: per-session commands, banner gate + once,
+                                      #   banner never crosses projects, one continuation per event,
+                                      #   no continuation for a non-away session, /resume
 ```
 
 ## Known limits
@@ -122,9 +128,9 @@ node --test test/integration.test.ts  # 4 tests: /away -> /drain round-trip, ban
 - `shortcut: drain does not capture mid-task intent; run /drain --note (one capped
   turn) or keep progress notes in away mode. Upgrade: hook session.compaction and
   write its summary into handoff.md.
-- `shortcut: the project id in the storage key comes from ctx.location.project.id,
-  which changes when a directory becomes a git repo (path hash -> repo-root hash);
-  that project starts from a fresh state. Upgrade: migrate on id change.
-- `shortcut: one project shares one state row, so /away in a second live session is
-  refused instead of cross-injecting. Upgrade: per-session state with a project-level
-  coordinator that owns continuation.
+- `shortcut: the handoff mailbox key uses ctx.location.project.id, which changes
+  when a directory becomes a git repo (path hash -> repo-root hash); that project
+  starts from a fresh mailbox. Upgrade: migrate on id change.
+- `shortcut: the away rules forbid nothing about dispatch, so two away sessions in
+  one project both continue independently — that is intended, the state is
+  per-session. Upgrade: none needed unless a project wants one driver session.

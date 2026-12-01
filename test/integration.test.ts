@@ -5,10 +5,11 @@ import path from "node:path"
 import test from "node:test"
 
 import plugin from "../src/index.ts"
-import { loadState, stateKey } from "../src/state.ts"
+import { handoffKey, loadHandoff, loadState, stateKey } from "../src/state.ts"
 
 // Drives the real setup() with a fake ctx: proves the command/tool wiring, the
-// per-project state scoping and the banner gate without a server.
+// per-session state scoping, the location-scoped banner and the event dedupe
+// without a server.
 function fakeCtx(projectID: string, store: Map<string, unknown>, dir: string, options: Record<string, unknown> = {}) {
   const prompts: Array<{ sessionID: string; text: string }> = []
   const synthetics: Array<{ sessionID: string; text: string }> = []
@@ -30,11 +31,6 @@ function fakeCtx(projectID: string, store: Map<string, unknown>, dir: string, op
       prompt: async (a: any) => void prompts.push(a),
       synthetic: async (a: any) => void synthetics.push(a),
       command: async (a: any) => ({ called: a }),
-      get: async ({ sessionID }: any) => {
-        // ses_dead* stands for a session the server no longer knows
-        if (String(sessionID).startsWith("ses_dead")) throw new Error("not found")
-        return {}
-      },
       list: async () => ({ data: [] }),
     },
     command: {
@@ -76,34 +72,41 @@ function fakeCtx(projectID: string, store: Map<string, unknown>, dir: string, op
   }
 }
 
-test("integration: /away -> /drain round-trip is scoped to its own project", async () => {
+const created = (id: string, projectID: string, dir: string, extra: Record<string, unknown> = {}) => ({
+  id: `evt-${id}`,
+  type: "session.created",
+  data: { sessionID: id, projectID, location: { directory: dir }, ...extra },
+})
+
+test("integration: commands touch only the session they ran in", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
   const store = new Map<string, unknown>()
   const a = fakeCtx("projA", store, tmp)
-  const b = fakeCtx("projB", store, tmp)
 
   await (plugin as any).setup(a.ctx)
   assert.ok(a.commands.has("away") && a.commands.has("drain") && a.commands.has("resume"))
   assert.ok(a.tools.has("away_defer_question") && a.tools.has("away_next_step"))
 
+  // two sessions of the same project may both be away: no shared row to fight over
   await a.commands.get("away").execute({ sessionID: "ses_a", prompt: "" })
-  assert.equal((await loadState(a.ctx)).mode, "away")
+  await a.commands.get("away").execute({ sessionID: "ses_b", prompt: "" })
+  assert.equal((await loadState(a.ctx, "ses_a")).mode, "away")
+  assert.equal((await loadState(a.ctx, "ses_b")).mode, "away")
 
-  const drained = await a.commands.get("drain").execute({ sessionID: "ses_a", prompt: "" })
+  // draining one session leaves the other away
+  const drained = await a.commands.get("drain").execute({ sessionID: "ses_b", prompt: "" })
   assert.match(drained.text, /drained: 1 dirty file\(s\), branch main/)
-  const handoff = path.join(tmp, ".opencode", "away-state") // project scope? no: global dir
-  const file = fs.readFileSync(
-    path.join(os.homedir(), ".config", "opencode", "away-state", "projA", "handoff.md"),
-    "utf8",
-  )
-  assert.match(file, /reason: drain/)
-  assert.match(file, /- a\.txt \(modified \+1\/-0\)/)
-  assert.ok(handoff.length > 0)
+  assert.equal((await loadState(a.ctx, "ses_b")).mode, "draining")
+  assert.equal((await loadState(a.ctx, "ses_a")).mode, "away")
 
-  // project B never sees A's draining state
-  assert.equal((await loadState(b.ctx)).mode, "idle")
-  assert.equal((await loadState(b.ctx)).pendingHandoff, false)
-  assert.notEqual(stateKey(a.ctx), stateKey(b.ctx))
+  // the handoff file lives in one fixed home, never inside the workspace
+  const file = path.join(os.homedir(), ".config", "opencode", "away-state", "projA", "handoff.md")
+  const text = fs.readFileSync(file, "utf8")
+  assert.match(text, /reason: drain/)
+  assert.match(text, /- a\.txt \(modified \+1\/-0\)/)
+  assert.ok(!file.startsWith(tmp))
+  assert.deepEqual(await loadHandoff(a.ctx), { pending: true, reason: "drain", bannerSent: false })
+  fs.rmSync(path.dirname(file), { recursive: true, force: true })
 })
 
 test("integration: no banner when the handoff file is missing or empty", async () => {
@@ -113,8 +116,8 @@ test("integration: no banner when the handoff file is missing or empty", async (
   await (plugin as any).setup(a.ctx)
 
   // pending flag set by hand, no handoff.md on disk -> silence
-  store.set(stateKey(a.ctx), { mode: "draining", scope: "global", pendingHandoff: true, handoffReason: "drain" })
-  a.push({ id: "evt1", type: "session.created", data: { sessionID: "ses_new" } })
+  store.set(handoffKey(a.ctx), { pending: true, reason: "drain", bannerSent: false })
+  a.push(created("ses_new", "projBanner", tmp))
   await new Promise((r) => setImmediate(r))
   assert.equal(a.synthetics.length, 0)
 
@@ -122,13 +125,41 @@ test("integration: no banner when the handoff file is missing or empty", async (
   const dir = path.join(os.homedir(), ".config", "opencode", "away-state", "projBanner")
   fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(path.join(dir, "handoff.md"), "---\nreason: drain\n---\n")
-  a.push({ id: "evt2", type: "session.created", data: { sessionID: "ses_new2" } })
+  a.push(created("ses_new2", "projBanner", tmp))
   await new Promise((r) => setImmediate(r))
   assert.equal(a.synthetics.length, 1)
   assert.match(a.synthetics[0].text, /Pending drain handoff/)
 
   // a third new session must not repeat the banner: once per drain
-  a.push({ id: "evt3", type: "session.created", data: { sessionID: "ses_new3" } })
+  a.push(created("ses_new3", "projBanner", tmp))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(a.synthetics.length, 1)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test("integration: a banner never crosses into another project's session", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
+  const store = new Map<string, unknown>()
+  const a = fakeCtx("projOwn", store, tmp)
+  await (plugin as any).setup(a.ctx)
+
+  const dir = path.join(os.homedir(), ".config", "opencode", "away-state", "projOwn")
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, "handoff.md"), "---\nreason: drain\n---\n")
+  store.set(handoffKey(a.ctx), { pending: true, reason: "drain", bannerSent: false })
+
+  // a session created in another project (or directory): this instance stays silent
+  a.push(created("ses_other", "projOther", path.join(tmp, "elsewhere")))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(a.synthetics.length, 0)
+
+  // a child session is never the one waiting on a handoff
+  a.push(created("ses_child", "projOwn", tmp, { parentID: "ses_parent" }))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(a.synthetics.length, 0)
+
+  // a primary session of this project gets the banner
+  a.push(created("ses_mine", "projOwn", tmp))
   await new Promise((r) => setImmediate(r))
   assert.equal(a.synthetics.length, 1)
   fs.rmSync(dir, { recursive: true, force: true })
@@ -154,19 +185,47 @@ test("integration: one continuation per event, not one per loop instance", async
   assert.equal(a.prompts.length, before + 2)
 })
 
-test("integration: /away refuses while another live session is away", async () => {
+test("integration: a continuation never reaches a session that is not away", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
   const store = new Map<string, unknown>()
-  const a = fakeCtx("projOne", store, tmp, { cooldownMs: 0 })
+  const a = fakeCtx("projScope", store, tmp, { cooldownMs: 0 })
   await (plugin as any).setup(a.ctx)
 
+  // ses_a is away, ses_b never ran /away: its event must not continue anything
   await a.commands.get("away").execute({ sessionID: "ses_a", prompt: "" })
-  const refused = await a.commands.get("away").execute({ sessionID: "ses_b", prompt: "" })
-  assert.match(refused.text, /already away in session ses_a/)
-  assert.equal((await loadState(a.ctx)).sessionID, "ses_a")
+  const before = a.prompts.length
+  a.push({ id: "evtB", type: "session.execution.succeeded", data: { sessionID: "ses_b" } })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(a.prompts.length, before)
+  assert.equal((await loadState(a.ctx, "ses_b")).mode, "idle")
 
-  // a dead previous session hands over instead of blocking forever
-  store.set(stateKey(a.ctx), { ...(store.get(stateKey(a.ctx)) as object), sessionID: "ses_dead" })
-  const taken = await a.commands.get("away").execute({ sessionID: "ses_b", prompt: "" })
-  assert.match(taken.text, /away mode on/)
+  // /back in ses_a stops its own loop and nothing else
+  await a.commands.get("back").execute({ sessionID: "ses_a" })
+  assert.equal((await loadState(a.ctx, "ses_a")).mode, "back")
+  const afterBack = a.prompts.length
+  a.push({ id: "evtA", type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(a.prompts.length, afterBack)
+})
+
+test("integration: /resume loads the handoff into the session it ran in", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
+  const store = new Map<string, unknown>()
+  const a = fakeCtx("projResume", store, tmp)
+  await (plugin as any).setup(a.ctx)
+
+  const none = await a.commands.get("resume").execute({ sessionID: "ses_r" })
+  assert.match(none.text, /nothing to resume/)
+
+  const dir = path.join(os.homedir(), ".config", "opencode", "away-state", "projResume")
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, "handoff.md"), "---\nreason: drain\n---\n\n## Next\n- do the thing\n")
+  await a.commands.get("away").execute({ sessionID: "ses_r", prompt: "" })
+  const ok = await a.commands.get("resume").execute({ sessionID: "ses_r" })
+  assert.match(ok.text, /handoff loaded/)
+  assert.match(a.prompts.at(-1)!.text, /do the thing/)
+  assert.equal(a.prompts.at(-1)!.sessionID, "ses_r")
+  assert.equal((await loadState(a.ctx, "ses_r")).mode, "back")
+  assert.deepEqual(await loadHandoff(a.ctx), { pending: false, reason: null, bannerSent: false })
+  fs.rmSync(dir, { recursive: true, force: true })
 })

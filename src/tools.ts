@@ -17,7 +17,7 @@ const schema = (properties: Record<string, unknown>, required: string[]) => ({
 })
 
 // Registers the two tools the away mode needs: defer a human-only item, and leave the next step.
-export function registerTools(ctx: any, getScope: () => Promise<"global" | "project">) {
+export function registerTools(ctx: any) {
   return ctx.tool.transform((editor: any) => {
     editor.add({
       name: "away_defer_question",
@@ -36,11 +36,10 @@ export function registerTools(ctx: any, getScope: () => Promise<"global" | "proj
         ["question"],
       ),
       execute: async (input: any) => {
-        const scope = await getScope()
         const target =
           input.complexity === "manual_task"
-            ? stateFile(ctx, scope, MANUAL_FILE)
-            : stateFile(ctx, scope, QUESTIONS_FILE)
+            ? stateFile(ctx, MANUAL_FILE)
+            : stateFile(ctx, QUESTIONS_FILE)
         const bullet = input.context ? `${input.question} — ${input.context}` : input.question
         appendBullet(target, target.endsWith(MANUAL_FILE) ? "Manual tasks" : "Deferred questions", bullet)
         return { content: [{ type: "text", text: `recorded in ${target}` }] }
@@ -53,8 +52,7 @@ export function registerTools(ctx: any, getScope: () => Promise<"global" | "proj
         "Store the single next action for the session that resumes after a drain. One line, imperative, no prose summary.",
       input: schema({ next: { type: "string", description: "Exact next action, one line." } }, ["next"]),
       execute: async (input: any) => {
-        const scope = await getScope()
-        const file = stateFile(ctx, scope, HANDOFF_FILE)
+        const file = stateFile(ctx, HANDOFF_FILE)
         const current = readIfExists(file)
         if (!current) return { content: [{ type: "text", text: "no handoff.md to update" }] }
         writeAtomic(file, setNextStep(String(input.next ?? ""), current))

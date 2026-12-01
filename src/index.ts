@@ -7,13 +7,14 @@ import {
   MANUAL_FILE,
   QUESTIONS_FILE,
   lastEventKey,
-  loadState,
   listCount,
+  loadHandoff,
+  loadState,
   readIfExists,
+  saveHandoff,
   saveState,
   stateFile,
   writeAtomic,
-  type Scope,
 } from "./state.ts"
 import { writeHandoff } from "./drain.ts"
 import { registerTools } from "./tools.ts"
@@ -44,7 +45,6 @@ interface Options {
   maxTurns?: number
   cooldownMs?: number
   stopCommand?: string
-  scope?: Scope
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -67,15 +67,6 @@ async function commandNames(ctx: any): Promise<string[]> {
   }
 }
 
-// A dead session id must not block /away forever: get() throwing = takeover.
-async function sessionAlive(ctx: any, id: string): Promise<boolean> {
-  try {
-    return Boolean(await ctx.session.get({ sessionID: id }))
-  } catch {
-    return false
-  }
-}
-
 export default Plugin.define({
   id: "opencode-away",
   async setup(ctx: any) {
@@ -84,20 +75,17 @@ export default Plugin.define({
     const maxTurns = opts.maxTurns ?? 40
     const cooldownMs = opts.cooldownMs ?? 3000
     const stopCommand = opts.stopCommand ?? "loop-stop"
-    let scope: Scope = opts.scope === "project" ? "project" : "global"
-
-    const getScope = async (): Promise<Scope> => (await loadState(ctx)).scope ?? scope
 
     const counts = () => ({
-      questions: listCount(stateFile(ctx, scope, QUESTIONS_FILE)),
-      manualTasks: listCount(stateFile(ctx, scope, MANUAL_FILE)),
+      questions: listCount(stateFile(ctx, QUESTIONS_FILE)),
+      manualTasks: listCount(stateFile(ctx, MANUAL_FILE)),
     })
 
     try {
-      await registerTools(ctx, getScope)
+      await registerTools(ctx)
       trace("tools:ok")
     } catch (e) {
-      const log = stateFile(ctx, scope, "plugin-error.log")
+      const log = stateFile(ctx, "plugin-error.log")
       writeAtomic(log, String(e instanceof Error ? e.stack : e))
       trace("tools:error " + String(e))
     }
@@ -107,103 +95,88 @@ export default Plugin.define({
       await withTimeout(
         ctx.command.transform((editor: any) => {
           trace("commands:cb")
-      editor.add({
-        name: "away",
-        description: "Unattended mode: keep working, defer human-only items instead of asking.",
-        execute: async ({ sessionID, prompt }: any) => {
-          const text = String(prompt ?? "")
-          scope = /(^|\s)(project|--local)(\s|$)/.test(text) ? "project" : opts.scope ?? "global"
-          const state = await loadState(ctx)
-          // one away session per project: two away sessions sharing one state row
-          // fought over it and each dispatched its own unattended rounds
-          if (
-            state.mode === "away" &&
-            state.sessionID &&
-            state.sessionID !== sessionID &&
-            (await sessionAlive(ctx, state.sessionID))
-          ) {
-            return { text: `already away in session ${state.sessionID}; run /back or /drain there first` }
-          }
-          await saveState(ctx, {
-            ...state,
-            mode: "away",
-            scope,
-            since: Date.now(),
-            sessionID,
-            turns: 0,
-            lastPromptAt: Date.now(),
-            pendingHandoff: false,
-            bannerSent: false,
-            handoffReason: null,
+          // Every command touches exactly the session it was run in: the state
+          // row is keyed by that session id, nothing here is project-global.
+          editor.add({
+            name: "away",
+            description: "Unattended mode for this session: keep working, defer human-only items instead of asking.",
+            execute: async ({ sessionID }: any) => {
+              const state = await loadState(ctx, sessionID)
+              await saveState(ctx, sessionID, {
+                ...state,
+                mode: "away",
+                since: Date.now(),
+                turns: 0,
+                lastPromptAt: Date.now(),
+              })
+              await ctx.session.prompt({ sessionID, text: AWAY_RULES, delivery: "queue" })
+              return { text: "away mode on (this session)" }
+            },
           })
-          await ctx.session.prompt({ sessionID, text: AWAY_RULES, delivery: "queue" })
-          return { text: `away mode on (scope: ${scope})` }
-        },
-      })
 
-      editor.add({
-        name: "back",
-        description: "Return to interactive mode with a short debrief and ranked questions.",
-        execute: async ({ sessionID }: any) => {
-          const state = await loadState(ctx)
-          scope = state.scope
-          await saveState(ctx, { ...state, mode: "back", sessionID: null, pendingHandoff: false, bannerSent: false })
-          const c = counts()
-          const brief = `${BACK_RULES}\n\nDeferred: ${c.questions} question(s) in ${stateFile(ctx, scope, QUESTIONS_FILE)}; ${c.manualTasks} manual task(s) in ${stateFile(ctx, scope, MANUAL_FILE)}.`
-          await ctx.session.prompt({ sessionID, text: brief, delivery: "queue" })
-          return { text: "back to interactive mode" }
-        },
-      })
-
-      editor.add({
-        name: "drain",
-        description: "Freeze work and snapshot state to handoff.md with no model turn (add --note for one next-step turn).",
-        execute: async ({ sessionID, prompt }: any) => {
-          const state = await loadState(ctx)
-          scope = state.scope
-          // freeze first: nothing new may start even if the snapshot fails
-          await saveState(ctx, { ...state, mode: "draining", handoffReason: "drain", pendingHandoff: true, bannerSent: false })
-
-          // stop another plugin's loop only when it is actually registered:
-          // an unknown name makes the server start a turn, which hangs drain
-          if ((await commandNames(ctx)).includes(stopCommand)) {
-            try {
-              await withTimeout(ctx.session.command({ sessionID, name: stopCommand, text: "" }), 5000)
-            } catch {
-              // draining mode already froze our own loop; a foreign loop keeps running
-            }
-          }
-
-          const { path, snap } = await writeHandoff(ctx, { ...state, mode: "draining", handoffReason: "drain" }, counts())
-
-          if (/--note/.test(String(prompt ?? ""))) {
-            await ctx.session.prompt({ sessionID, text: DRAIN_NOTE, delivery: "queue" })
-          }
-          return {
-            text: `drained: ${snap.dirty.length} dirty file(s), branch ${snap.branch}, handoff ${path}`,
-          }
-        },
-      })
-
-      editor.add({
-        name: "resume",
-        description: "Load the pending drain handoff into this session.",
-        execute: async ({ sessionID }: any) => {
-          const state = await loadState(ctx)
-          scope = state.scope
-          const handoff = readIfExists(stateFile(ctx, scope, HANDOFF_FILE))
-          if (!handoff) return { text: "no handoff.md: nothing to resume" }
-          const c = counts()
-          await ctx.session.prompt({
-            sessionID,
-            text: `Resume work from this handoff. Do not restate it.\n\n${handoff}\nDeferred: ${c.questions} question(s), ${c.manualTasks} manual task(s).`,
-            delivery: "queue",
+          editor.add({
+            name: "back",
+            description: "Return this session to interactive mode with a short debrief and ranked questions.",
+            execute: async ({ sessionID }: any) => {
+              const state = await loadState(ctx, sessionID)
+              await saveState(ctx, sessionID, { ...state, mode: "back" })
+              const c = counts()
+              const brief = `${BACK_RULES}\n\nDeferred: ${c.questions} question(s) in ${stateFile(ctx, QUESTIONS_FILE)}; ${c.manualTasks} manual task(s) in ${stateFile(ctx, MANUAL_FILE)}.`
+              await ctx.session.prompt({ sessionID, text: brief, delivery: "queue" })
+              return { text: "back to interactive mode" }
+            },
           })
-          await saveState(ctx, { ...state, mode: "back", pendingHandoff: false, sessionID: null, bannerSent: false })
-          return { text: "handoff loaded" }
-        },
-      })
-    }),
+
+          editor.add({
+            name: "drain",
+            description: "Freeze this session and snapshot state to handoff.md with no model turn (add --note for one next-step turn).",
+            execute: async ({ sessionID, prompt }: any) => {
+              const state = await loadState(ctx, sessionID)
+              const frozen = { ...state, mode: "draining" as const }
+              // freeze first: nothing new may start even if the snapshot fails
+              await saveState(ctx, sessionID, frozen)
+
+              // stop another plugin's loop only when it is actually registered:
+              // an unknown name makes the server start a turn, which hangs drain
+              if ((await commandNames(ctx)).includes(stopCommand)) {
+                try {
+                  await withTimeout(ctx.session.command({ sessionID, name: stopCommand, text: "" }), 5000)
+                } catch {
+                  // draining mode already froze our own loop; a foreign loop keeps running
+                }
+              }
+
+              const { path, snap } = await writeHandoff(ctx, frozen, "drain", counts())
+              await saveHandoff(ctx, { pending: true, reason: "drain", bannerSent: false })
+
+              if (/--note/.test(String(prompt ?? ""))) {
+                await ctx.session.prompt({ sessionID, text: DRAIN_NOTE, delivery: "queue" })
+              }
+              return {
+                text: `drained: ${snap.dirty.length} dirty file(s), branch ${snap.branch}, handoff ${path}`,
+              }
+            },
+          })
+
+          editor.add({
+            name: "resume",
+            description: "Load the pending drain handoff into this session.",
+            execute: async ({ sessionID }: any) => {
+              const handoff = readIfExists(stateFile(ctx, HANDOFF_FILE))
+              if (!handoff) return { text: "no handoff.md: nothing to resume" }
+              const c = counts()
+              await ctx.session.prompt({
+                sessionID,
+                text: `Resume work from this handoff. Do not restate it.\n\n${handoff}\nDeferred: ${c.questions} question(s), ${c.manualTasks} manual task(s).`,
+                delivery: "queue",
+              })
+              const state = await loadState(ctx, sessionID)
+              await saveState(ctx, sessionID, { ...state, mode: "back" })
+              await saveHandoff(ctx, { pending: false, reason: null, bannerSent: false })
+              return { text: "handoff loaded" }
+            },
+          })
+        }),
         8000,
       )
       trace("commands:ok")
@@ -221,8 +194,8 @@ export default Plugin.define({
         const id = event?.data?.sessionID
         if (!id) continue
         // one handling per event per project: a reload leaves the previous
-        // instance's loop running against the same kv row, and two injections
-        // for one event are what repeated a prompt four times
+        // instance's loop running, and two injections for one event are what
+        // repeated a prompt four times
         try {
           const seen = await ctx.storage.get(lastEventKey(ctx))
           if (seen === event?.id) continue
@@ -230,37 +203,42 @@ export default Plugin.define({
         } catch {}
         try {
           if (event.type === "session.created") {
-            const state = await loadState(ctx)
-            if (!state.pendingHandoff || state.bannerSent) continue
-            let primary = true
-            try {
-              const row = await ctx.session.get({ sessionID: id })
-              primary = !row?.parentID && !row?.data?.parentID
-            } catch {
-              primary = true
-            }
-            if (!primary) continue
-            // no banner without a real handoff on disk: a stale flag from another
-            // project must not send every new session chasing an empty file
-            const file = stateFile(ctx, state.scope, HANDOFF_FILE)
-            const handoff = readIfExists(file)
-            if (!handoff || !handoff.trim()) continue
+            const d = event?.data ?? {}
+            const handoff = await loadHandoff(ctx)
+            if (!handoff.pending || handoff.bannerSent) continue
+            // a child session is never the one waiting on a handoff
+            if (d.parentID) continue
+            // the event bus is not location-scoped: every loaded plugin instance
+            // hears every session.created. Without this check one new session
+            // collected a banner from each stale instance, each naming its own
+            // project's handoff, and the agent went chasing all of them
+            const ownProject = ctx.location?.project?.id
+            const ownDir = ctx.location?.directory
+            const sessionDir = d.location?.directory ?? event?.location?.directory
+            if (d.projectID && ownProject && d.projectID !== ownProject) continue
+            if (sessionDir && ownDir && sessionDir !== ownDir) continue
+            if (!d.projectID && !sessionDir && ownProject) continue
+            // no banner without a real handoff on disk
+            const file = stateFile(ctx, HANDOFF_FILE)
+            const text = readIfExists(file)
+            if (!text || !text.trim()) continue
             await ctx.session.synthetic({
               sessionID: id,
-              text: `Pending ${state.handoffReason ?? "drain"} handoff at ${file}. Run /resume to load it.`,
+              text: `Pending ${handoff.reason ?? "drain"} handoff at ${file}. Run /resume to load it.`,
             })
             // once per drain: every later new session stays silent, /resume is explicit
-            await saveState(ctx, { ...state, bannerSent: true })
+            await saveHandoff(ctx, { ...handoff, bannerSent: true })
             continue
           }
 
-          const state = await loadState(ctx)
-          if (state.mode !== "away" || !state.sessionID || state.pendingHandoff) continue
-          if (state.sessionID !== id) continue
+          // continuation is scoped by the key: only the session that ran /away
+          // has an away row, so no other session can be continued by this event
+          const state = await loadState(ctx, id)
+          if (state.mode !== "away") continue
           if (Date.now() - state.lastPromptAt < cooldownMs) continue
 
           if (state.turns >= maxTurns) {
-            await saveState(ctx, { ...state, mode: "back", sessionID: null, bannerSent: false })
+            await saveState(ctx, id, { ...state, mode: "back" })
             await ctx.session.synthetic({
               sessionID: id,
               text: `Away budget exhausted (${maxTurns} turns). Run /back.`,
@@ -268,7 +246,7 @@ export default Plugin.define({
             continue
           }
 
-          await saveState(ctx, { ...state, turns: state.turns + 1, lastPromptAt: Date.now() })
+          await saveState(ctx, id, { ...state, turns: state.turns + 1, lastPromptAt: Date.now() })
           await ctx.session.prompt({ sessionID: id, text: CONTINUE, delivery: "queue" })
         } catch {
           // a failed continuation must never kill the subscription

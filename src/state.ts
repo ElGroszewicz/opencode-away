@@ -3,74 +3,90 @@ import os from "node:os"
 import path from "node:path"
 
 export type Mode = "idle" | "away" | "back" | "draining"
-export type Scope = "global" | "project"
 
+// Away state belongs to exactly one session: the row is keyed by its id, so a
+// command run in one session can never move another session's mode.
 export interface AwayState {
   mode: Mode
-  scope: Scope
   since: number
-  sessionID: string | null
   turns: number
   lastPromptAt: number
-  pendingHandoff: boolean
-  handoffReason: "drain" | "away" | null
+}
+
+// The one project-level fact: a drained handoff waits to be resumed, and the
+// banner about it fires once. Files live under the project id, state under the
+// session id.
+export interface HandoffState {
+  pending: boolean
+  reason: "drain" | "away" | null
   bannerSent: boolean
 }
 
-// ctx.storage is one global kv namespace shared by every project: scope the key
-// by project id or one repo's away/drain state leaks into every other session.
-export function stateKey(ctx: any): string {
-  const projectID = ctx.location?.project?.id ?? "unknown"
-  return `away:${projectID}:state`
+export function stateKey(ctx: any, sessionID: string): string {
+  return `away:${sessionID}:state`
 }
+
+export function handoffKey(ctx: any): string {
+  return `away:${ctx.location?.project?.id ?? "unknown"}:handoff`
+}
+
 // One project, one event handling: every loop instance sharing this key must not
 // inject twice for the same event (a reload leaves the old loop running).
 export function lastEventKey(ctx: any): string {
   return `away:${ctx.location?.project?.id ?? "unknown"}:lastEvent`
 }
+
 export const QUESTIONS_FILE = "questions.md"
 export const MANUAL_FILE = "manual-tasks.md"
 export const HANDOFF_FILE = "handoff.md"
 
-export function defaultState(scope: Scope = "global"): AwayState {
-  return {
-    mode: "idle",
-    scope,
-    since: 0,
-    sessionID: null,
-    turns: 0,
-    lastPromptAt: 0,
-    pendingHandoff: false,
-    handoffReason: null,
-    bannerSent: false,
-  }
+export function defaultState(): AwayState {
+  return { mode: "idle", since: 0, turns: 0, lastPromptAt: 0 }
+}
+
+export function defaultHandoff(): HandoffState {
+  return { pending: false, reason: null, bannerSent: false }
 }
 
 // ctx.storage is plugin-scoped, durable across service restarts (probed).
-export async function loadState(ctx: any): Promise<AwayState> {
+export async function loadState(ctx: any, sessionID: string): Promise<AwayState> {
   let saved: Partial<AwayState> | null = null
   try {
-    saved = await ctx.storage.get(stateKey(ctx))
+    saved = await ctx.storage.get(stateKey(ctx, sessionID))
   } catch {
     saved = null
   }
   return { ...defaultState(), ...(saved ?? {}) }
 }
 
-export function saveState(ctx: any, state: AwayState): Promise<void> {
-  return ctx.storage.set(stateKey(ctx), state)
+export function saveState(ctx: any, sessionID: string, state: AwayState): Promise<void> {
+  return ctx.storage.set(stateKey(ctx, sessionID), state)
 }
 
-// global: ~/.config/opencode/away-state/<project-id>/  |  project: <workspace>/.opencode/away-state/
-export function stateDir(ctx: any, scope: Scope): string {
-  if (scope === "project") return path.join(ctx.location.directory, ".opencode", "away-state")
+export async function loadHandoff(ctx: any): Promise<HandoffState> {
+  let saved: Partial<HandoffState> | null = null
+  try {
+    saved = await ctx.storage.get(handoffKey(ctx))
+  } catch {
+    saved = null
+  }
+  return { ...defaultHandoff(), ...(saved ?? {}) }
+}
+
+export function saveHandoff(ctx: any, handoff: HandoffState): Promise<void> {
+  return ctx.storage.set(handoffKey(ctx), handoff)
+}
+
+// ~/.config/opencode/away-state/<project-id>/ — one fixed home: no global vs
+// project scope to choose, nothing is written inside the workspace.
+export function stateDir(ctx: any): string {
   const projectID = ctx.location?.project?.id ?? "unknown"
   const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config")
   return path.join(base, "opencode", "away-state", projectID)
 }
 
-export function stateFile(ctx: any, scope: Scope, name: string): string {
-  return path.join(stateDir(ctx, scope), name)
+export function stateFile(ctx: any, name: string): string {
+  return path.join(stateDir(ctx), name)
 }
 
 export function writeAtomic(file: string, text: string): void {

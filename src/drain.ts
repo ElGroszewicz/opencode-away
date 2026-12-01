@@ -1,4 +1,10 @@
-import { HANDOFF_FILE, stateFile, writeAtomic, type AwayState } from "./state.ts"
+import {
+  HANDOFF_FILE,
+  stateFile,
+  writeAtomic,
+  type AwayState,
+  type HandoffState,
+} from "./state.ts"
 
 export interface Snapshot {
   branch: string
@@ -59,11 +65,17 @@ export async function snapshot(ctx: any, counts: { questions: number; manualTask
 }
 
 // Token-lean, frontmatter + bullets. No prose: a future session reads this, not a human.
-export function renderHandoff(state: AwayState, snap: Snapshot, at: number, nextStep?: string): string {
+export function renderHandoff(
+  state: AwayState,
+  reason: HandoffState["reason"],
+  snap: Snapshot,
+  at: number,
+  nextStep?: string,
+): string {
   const iso = new Date(at).toISOString()
   const lines = [
     "---",
-    `reason: ${state.handoffReason ?? state.mode}`,
+    `reason: ${reason ?? state.mode}`,
     `at: ${iso}`,
     `branch: ${snap.branch}`,
     `dirty_files: ${snap.dirty.length}`,
@@ -94,12 +106,13 @@ export function renderHandoff(state: AwayState, snap: Snapshot, at: number, next
 export async function writeHandoff(
   ctx: any,
   state: AwayState,
+  reason: HandoffState["reason"],
   counts: { questions: number; manualTasks: number },
   nextStep?: string,
 ): Promise<{ path: string; snap: Snapshot }> {
   const snap = await snapshot(ctx, counts)
-  const file = stateFile(ctx, state.scope, HANDOFF_FILE)
-  writeAtomic(file, renderHandoff(state, snap, Date.now(), nextStep))
+  const file = stateFile(ctx, HANDOFF_FILE)
+  writeAtomic(file, renderHandoff(state, reason, snap, Date.now(), nextStep))
   return { path: file, snap }
 }
 
