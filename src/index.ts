@@ -6,6 +6,7 @@ import {
   HANDOFF_FILE,
   MANUAL_FILE,
   QUESTIONS_FILE,
+  lastEventKey,
   loadState,
   listCount,
   readIfExists,
@@ -20,7 +21,8 @@ import { registerTools } from "./tools.ts"
 const AWAY_RULES = `AWAY MODE active. Work continuously; never wait for the user.
 - Unblocked task? Do it. No permission requests, no plan confirmations, no "shall I".
 - Blocker, ambiguity, product decision, manual QA, missing secret? Call away_defer_question (complexity "simple" or "manual_task") and take the next unblocked task.
-- Prefer subagents for independent work. Keep commits per concern, leave the tree green.
+- Do not spawn subagents or new sessions: unattended sessions that create sessions are the bug this mode exists to avoid.
+- Keep commits per concern, leave the tree green.
 - End a turn only when no unblocked task remains; then reply exactly: AWAY: idle`
 
 const CONTINUE = `Continue away mode: take the next unblocked task. If none remains, reply exactly: AWAY: idle`
@@ -66,6 +68,15 @@ async function commandNames(ctx: any): Promise<string[]> {
   }
 }
 
+// A dead session id must not block /away forever: get() throwing = takeover.
+async function sessionAlive(ctx: any, id: string): Promise<boolean> {
+  try {
+    return Boolean(await ctx.session.get({ sessionID: id }))
+  } catch {
+    return false
+  }
+}
+
 export default Plugin.define({
   id: "opencode-away",
   async setup(ctx: any) {
@@ -104,6 +115,16 @@ export default Plugin.define({
           const text = String(prompt ?? "")
           scope = /(^|\s)(project|--local)(\s|$)/.test(text) ? "project" : opts.scope ?? "global"
           const state = await loadState(ctx)
+          // one away session per project: two away sessions sharing one state row
+          // fought over it and each dispatched its own unattended rounds
+          if (
+            state.mode === "away" &&
+            state.sessionID &&
+            state.sessionID !== sessionID &&
+            (await sessionAlive(ctx, state.sessionID))
+          ) {
+            return { text: `already away in session ${state.sessionID}; run /back or /drain there first` }
+          }
           await saveState(ctx, {
             ...state,
             mode: "away",
@@ -113,6 +134,7 @@ export default Plugin.define({
             turns: 0,
             lastPromptAt: Date.now(),
             pendingHandoff: false,
+            bannerSent: false,
             handoffReason: null,
           })
           await ctx.session.prompt({ sessionID, text: AWAY_RULES, delivery: "queue" })
@@ -126,7 +148,7 @@ export default Plugin.define({
         execute: async ({ sessionID }: any) => {
           const state = await loadState(ctx)
           scope = state.scope
-          await saveState(ctx, { ...state, mode: "back", sessionID: null, pendingHandoff: false })
+          await saveState(ctx, { ...state, mode: "back", sessionID: null, pendingHandoff: false, bannerSent: false })
           const c = counts()
           const brief = `${BACK_RULES}\n\nDeferred: ${c.questions} question(s) in ${stateFile(ctx, scope, QUESTIONS_FILE)}; ${c.manualTasks} manual task(s) in ${stateFile(ctx, scope, MANUAL_FILE)}.`
           await ctx.session.prompt({ sessionID, text: brief, delivery: "queue" })
@@ -141,7 +163,7 @@ export default Plugin.define({
           const state = await loadState(ctx)
           scope = state.scope
           // freeze first: nothing new may start even if the snapshot fails
-          await saveState(ctx, { ...state, mode: "draining", handoffReason: "drain", pendingHandoff: true })
+          await saveState(ctx, { ...state, mode: "draining", handoffReason: "drain", pendingHandoff: true, bannerSent: false })
 
           // stop another plugin's loop only when it is actually registered:
           // an unknown name makes the server start a turn, which hangs drain
@@ -178,7 +200,7 @@ export default Plugin.define({
             text: `Resume work from this handoff. Do not restate it.\n\n${handoff}\nDeferred: ${c.questions} question(s), ${c.manualTasks} manual task(s).`,
             delivery: "queue",
           })
-          await saveState(ctx, { ...state, mode: "back", pendingHandoff: false, sessionID: null })
+          await saveState(ctx, { ...state, mode: "back", pendingHandoff: false, sessionID: null, bannerSent: false })
           return { text: "handoff loaded" }
         },
       })
@@ -191,16 +213,26 @@ export default Plugin.define({
     }
 
     // Deterministic continuation: session.idle is unreliable in v2, execution.succeeded is not.
+    const abort = new AbortController()
     const loop = async () => {
       for await (const event of ctx.event.subscribe({
         types: ["session.execution.succeeded", "session.created"],
+        signal: abort.signal,
       })) {
         const id = event?.data?.sessionID
         if (!id) continue
+        // one handling per event per project: a reload leaves the previous
+        // instance's loop running against the same kv row, and two injections
+        // for one event are what repeated a prompt four times
+        try {
+          const seen = await ctx.storage.get(lastEventKey(ctx))
+          if (seen === event?.id) continue
+          await ctx.storage.set(lastEventKey(ctx), event?.id)
+        } catch {}
         try {
           if (event.type === "session.created") {
             const state = await loadState(ctx)
-            if (!state.pendingHandoff) continue
+            if (!state.pendingHandoff || state.bannerSent) continue
             let primary = true
             try {
               const row = await ctx.session.get({ sessionID: id })
@@ -218,6 +250,8 @@ export default Plugin.define({
               sessionID: id,
               text: `Pending ${state.handoffReason ?? "drain"} handoff at ${file}. Run /resume to load it.`,
             })
+            // once per drain: every later new session stays silent, /resume is explicit
+            await saveState(ctx, { ...state, bannerSent: true })
             continue
           }
 
@@ -227,7 +261,7 @@ export default Plugin.define({
           if (Date.now() - state.lastPromptAt < cooldownMs) continue
 
           if (state.turns >= maxTurns) {
-            await saveState(ctx, { ...state, mode: "back", sessionID: null })
+            await saveState(ctx, { ...state, mode: "back", sessionID: null, bannerSent: false })
             await ctx.session.synthetic({
               sessionID: id,
               text: `Away budget exhausted (${maxTurns} turns). Run /back.`,
@@ -244,6 +278,7 @@ export default Plugin.define({
     }
     void loop().catch((e) => trace("loop:error " + String(e)))
 
-    return () => {}
+    // a reload must kill this instance's loop: the signal ends the subscription
+    return () => abort.abort()
   },
 })

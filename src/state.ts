@@ -14,6 +14,7 @@ export interface AwayState {
   lastPromptAt: number
   pendingHandoff: boolean
   handoffReason: "drain" | "away" | null
+  bannerSent: boolean
 }
 
 // ctx.storage is one global kv namespace shared by every project: scope the key
@@ -21,6 +22,11 @@ export interface AwayState {
 export function stateKey(ctx: any): string {
   const projectID = ctx.location?.project?.id ?? "unknown"
   return `away:${projectID}:state`
+}
+// One project, one event handling: every loop instance sharing this key must not
+// inject twice for the same event (a reload leaves the old loop running).
+export function lastEventKey(ctx: any): string {
+  return `away:${ctx.location?.project?.id ?? "unknown"}:lastEvent`
 }
 export const QUESTIONS_FILE = "questions.md"
 export const MANUAL_FILE = "manual-tasks.md"
@@ -36,6 +42,7 @@ export function defaultState(scope: Scope = "global"): AwayState {
     lastPromptAt: 0,
     pendingHandoff: false,
     handoffReason: null,
+    bannerSent: false,
   }
 }
 

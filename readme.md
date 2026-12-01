@@ -56,10 +56,14 @@ no config entry needed).
 ## State
 
 - Machine state (`mode`, `scope`, `sessionID`, `turns`, `lastPromptAt`,
-  `pendingHandoff`, `handoffReason`): `ctx.storage` key `away:<project-id>:state`.
+  `pendingHandoff`, `handoffReason`, `bannerSent`): `ctx.storage` key
+  `away:<project-id>:state`.
   `ctx.storage` is ONE global kv namespace for the plugin, so the project id in
   the key is the only isolation — without it one repo's draining state leaked a
   bogus banner into every new session of every project.
+- One more kv key, `away:<project-id>:lastEvent`, holds the last handled event
+  id: a plugin reload leaves the previous instance's loop subscribed, and without
+  the guard two loops answered one event with two prompts.
 - Files: global `~/.config/opencode/away-state/<project-id>/`, project
   `<workspace>/.opencode/away-state/`. All writes are temp-file + `rename`.
 - `handoff.md` is YAML frontmatter + bullets (< 600 chars), never prose.
@@ -71,7 +75,16 @@ observation: `session.idle` never fired, `session.execution.succeeded` did). Con
 only when the saved state is `away` for that exact session, `cooldownMs` elapsed and
 `turns < maxTurns`; at the cap it drops to `back` and posts a synthetic notice.
 On `session.created` with `pendingHandoff`, primary sessions only (`parentID` absent)
-get a synthetic banner pointing at `handoff.md`.
+get a synthetic banner pointing at `handoff.md` — once per drain, then `/resume` is
+explicit. The subscription carries an AbortSignal aborted by setup's cleanup, so a
+reload kills the old loop instead of leaving it running beside the new one.
+
+## Away-mode rules
+
+AWAY_RULES (injected on `/away`) forbid spawning subagents or new sessions: unattended
+sessions that create sessions multiply the work. `/away` also refuses while another
+live session of the same project is away (a dead previous session hands over), so one
+project has exactly one away session and one shared state row.
 
 ## Smoke test (how this was verified)
 
@@ -98,7 +111,8 @@ files or `GET /api/command --param "location[directory]=<dir>"` as the load chec
 
 ```
 node --test test/away.test.ts         # 8 tests: atomic write, bullets, handoff, next-step, project scoping
-node --test test/integration.test.ts  # 2 tests: /away -> /drain round-trip on a fake ctx, banner gate
+node --test test/integration.test.ts  # 4 tests: /away -> /drain round-trip, banner gate + once,
+                                      #   one continuation per event, one away session per project
 ```
 
 ## Known limits
@@ -109,6 +123,6 @@ node --test test/integration.test.ts  # 2 tests: /away -> /drain round-trip on a
 - `shortcut: the project id in the storage key comes from ctx.location.project.id,
   which changes when a directory becomes a git repo (path hash -> repo-root hash);
   that project starts from a fresh state. Upgrade: migrate on id change.
-- `shortcut: the pending-handoff banner fires on session.created until /resume
-  consumes the flag; a handoff nobody resumes re-banners every new session of that
-  project (gated on the file existing, never empty). Upgrade: expire after N sessions.
+- `shortcut: the away rules forbid subagents, so away mode does independent work
+  inline instead of dispatching rounds. Upgrade: a dispatch tool that reports back
+  into the same away session.
