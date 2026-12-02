@@ -18,6 +18,7 @@ function fakeCtx(projectID: string, store: Map<string, unknown>, dir: string, op
   const queue: Array<Record<string, unknown>> = []
   const waiters: Array<(e: Record<string, unknown>) => void> = []
   const hooks = new Map<string, any>()
+  const parents = new Map<string, string>()
 
   const ctx = {
     location: { directory: dir, project: { id: projectID, directory: dir, canonical: dir } },
@@ -33,6 +34,7 @@ function fakeCtx(projectID: string, store: Map<string, unknown>, dir: string, op
       synthetic: async (a: any) => void synthetics.push(a),
       command: async (a: any) => ({ called: a }),
       list: async () => ({ data: [] }),
+      get: async (a: any) => ({ id: a?.sessionID, parentID: parents.get(a?.sessionID) }),
     },
     command: {
       list: async () => ({ data: [{ name: "loop-stop" }] }),
@@ -72,6 +74,7 @@ function fakeCtx(projectID: string, store: Map<string, unknown>, dir: string, op
     commands,
     tools,
     hooks,
+    parents,
     push: (e: Record<string, unknown>) => {
       queue.push(e)
       const w = waiters.shift()
@@ -253,8 +256,16 @@ test("integration: question is blocked while away and free otherwise", async () 
   await hook({ tool: "bash", sessionID: "ses_q" })
   await hook({ tool: "question", sessionID: "ses_other" })
 
+  // a child and a grandchild inherit the block; an unrelated session in the same project does not
+  a.parents.set("ses_child", "ses_q")
+  a.parents.set("ses_grand", "ses_child")
+  await assert.rejects(() => hook({ tool: "question", sessionID: "ses_child" }), /away_defer_question/)
+  await assert.rejects(() => hook({ tool: "question", sessionID: "ses_grand" }), /away_defer_question/)
+  await hook({ tool: "question", sessionID: "ses_unrelated" })
+
   await a.commands.get("back").execute({ sessionID: "ses_q" })
   await hook({ tool: "question", sessionID: "ses_q" })
+  await hook({ tool: "question", sessionID: "ses_child" })
 })
 
 test("integration: /resume loads the handoff into the session it ran in", async () => {

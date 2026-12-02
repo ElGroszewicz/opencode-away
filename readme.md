@@ -82,9 +82,12 @@ burning the budget (one pre-fix wait burned 30 of 40 turns in 7 minutes). The
 subscription carries an AbortSignal aborted by setup's cleanup, so a reload kills the
 old loop instead of leaving it running beside the new one.
 
-While a session is away, `ctx.tool.hook("execute.before")` rejects any `question`
-call: it blocks the session until answered, and no event fires to continue it. The
-rejection tells the model to use `away_defer_question` instead.
+While a session is away — or has an away ancestor — `ctx.tool.hook("execute.before")`
+rejects any `question` call: it blocks the session until answered, and no event fires
+to continue it. The hook walks the parent chain (bounded at 16, via `ctx.session.get`)
+so a subagent cannot stall the away parent waiting on it, while an unrelated session
+in the same project stays free. The rejection tells the model to use
+`away_defer_question` instead.
 
 On `session.created` with a pending handoff, primary sessions only (`parentID`
 absent, and the event's `projectID`/`location` matching this instance's own) get

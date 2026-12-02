@@ -92,13 +92,25 @@ export default Plugin.define({
     }
 
     // a question call in away mode is an unrecoverable stall: no execution event
-    // fires until it is answered, so nothing can continue the session
+    // fires until it is answered, so nothing can continue the session. A session
+    // inherits this from an away ancestor (a subagent's question stalls the parent
+    // waiting on it), so walk up the parent chain, bounded.
+    const awayInChain = async (sessionID: string) => {
+      let id: string | undefined = sessionID
+      for (let depth = 0; depth < 16 && id; depth++) {
+        const state = await loadState(ctx, id)
+        if (state.mode === "away") return true
+        if (typeof (ctx.session as any)?.get !== "function") return false
+        const info: any = await (ctx.session as any).get({ sessionID: id }).catch(() => null)
+        id = info?.parentID ?? undefined
+      }
+      return false
+    }
     try {
       await ctx.tool.hook("execute.before", async (e: any) => {
         if (e?.tool !== "question") return
-        const state = await loadState(ctx, e.sessionID)
-        if (state.mode === "away") {
-          throw new Error("question is blocked in away mode: call away_defer_question and continue")
+        if (await awayInChain(e.sessionID)) {
+          throw new Error("question is blocked while this session or a parent is in away mode: call away_defer_question and continue")
         }
       })
       trace("hook:ok")
