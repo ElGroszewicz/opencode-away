@@ -72,12 +72,19 @@ session it was run in.
 ## Continuation loop
 
 Subscribes to `session.execution.succeeded` (v2 `session.idle` is unreliable; one
-observation: `session.idle` never fired, `session.execution.succeeded` did). The
-state key is the event's session id, so a continuation can only ever reach the
-session that ran `/away`: `cooldownMs` elapsed and `turns < maxTurns`, else it
-drops to `back` and posts a synthetic notice. The subscription carries an
-AbortSignal aborted by setup's cleanup, so a reload kills the old loop instead of
-leaving it running beside the new one.
+observation: `session.idle` never fired, `session.execution.succeeded` did) and
+remembers each session's last `session.text.ended` text. The state key is the event's
+session id, so a continuation can only ever reach the session that ran `/away`:
+`cooldownMs` elapsed and `turns < maxTurns`, else it drops to `back` and posts a
+synthetic notice. A turn whose text contains the `AWAY: idle` sentinel is not
+continued and costs no turn, so a wait on running gates pauses the loop instead of
+burning the budget (one pre-fix wait burned 30 of 40 turns in 7 minutes). The
+subscription carries an AbortSignal aborted by setup's cleanup, so a reload kills the
+old loop instead of leaving it running beside the new one.
+
+While a session is away, `ctx.tool.hook("execute.before")` rejects any `question`
+call: it blocks the session until answered, and no event fires to continue it. The
+rejection tells the model to use `away_defer_question` instead.
 
 On `session.created` with a pending handoff, primary sessions only (`parentID`
 absent, and the event's `projectID`/`location` matching this instance's own) get
@@ -90,7 +97,8 @@ own project's handoff.
 
 AWAY_RULES (injected on `/away`) add exactly one rule: never stop to wait for the user.
 Blockers go to `away_defer_question` and the turn ends only with the literal reply
-`AWAY: idle`. The plugin has no opinion on how the work is done — dispatch, subagents,
+`AWAY: idle`. The `question` tool is blocked by a hook while away (see above). The
+plugin has no opinion on how the work is done — dispatch, subagents,
 commits and tree state stay with the project contract.
 
 ## Smoke test (how this was verified)
@@ -118,9 +126,10 @@ files or `GET /api/command --param "location[directory]=<dir>"` as the load chec
 
 ```
 node --test test/away.test.ts         # 9 tests: atomic write, bullets, handoff, next-step, session scoping
-node --test test/integration.test.ts  # 6 tests: per-session commands, banner gate + once,
+node --test test/integration.test.ts  # 8 tests: per-session commands, banner gate + once,
                                       #   banner never crosses projects, one continuation per event,
-                                      #   no continuation for a non-away session, /resume
+                                      #   no continuation for a non-away session, idle sentinel pauses
+                                      #   without spending a turn, question blocked while away, /resume
 ```
 
 ## Known limits

@@ -23,6 +23,7 @@ const AWAY_RULES = `AWAY MODE active. The only rule this mode adds: never stop t
 - Unblocked task? Do it. Do not ask, do not confirm plans, do not request permission.
 - Blocker, ambiguity, product decision, manual QA, missing secret? Call away_defer_question (complexity "simple" or "manual_task") and take the next unblocked task.
 - End a turn only when no unblocked task remains; then reply exactly: AWAY: idle
+- Never call the question tool: it blocks the session. Call away_defer_question instead.
 - Everything else follows the project contract: this mode changes only when you stop for the user.`
 
 const CONTINUE = `Continue away mode: take the next unblocked task. If none remains, reply exactly: AWAY: idle`
@@ -88,6 +89,21 @@ export default Plugin.define({
       const log = stateFile(ctx, "plugin-error.log")
       writeAtomic(log, String(e instanceof Error ? e.stack : e))
       trace("tools:error " + String(e))
+    }
+
+    // a question call in away mode is an unrecoverable stall: no execution event
+    // fires until it is answered, so nothing can continue the session
+    try {
+      await ctx.tool.hook("execute.before", async (e: any) => {
+        if (e?.tool !== "question") return
+        const state = await loadState(ctx, e.sessionID)
+        if (state.mode === "away") {
+          throw new Error("question is blocked in away mode: call away_defer_question and continue")
+        }
+      })
+      trace("hook:ok")
+    } catch (e) {
+      trace("hook:error " + String(e))
     }
 
     try {
@@ -186,13 +202,19 @@ export default Plugin.define({
 
     // Deterministic continuation: session.idle is unreliable in v2, execution.succeeded is not.
     const abort = new AbortController()
+    // last assistant text per session: the AWAY: idle sentinel is a reply, not an event
+    const lastText = new Map<string, string>()
     const loop = async () => {
       for await (const event of ctx.event.subscribe({
-        types: ["session.execution.succeeded", "session.created"],
+        types: ["session.execution.succeeded", "session.created", "session.text.ended"],
         signal: abort.signal,
       })) {
         const id = event?.data?.sessionID
         if (!id) continue
+        if (event.type === "session.text.ended") {
+          lastText.set(id, String(event?.data?.text ?? ""))
+          continue
+        }
         // one handling per event per project: a reload leaves the previous
         // instance's loop running, and two injections for one event are what
         // repeated a prompt four times
@@ -235,6 +257,12 @@ export default Plugin.define({
           // has an away row, so no other session can be continued by this event
           const state = await loadState(ctx, id)
           if (state.mode !== "away") continue
+          // the model said "nothing unblocked": pausing costs nothing, and the
+          // next background result wakes it again. Without this, one 7-minute
+          // wait on running gates burned 30 of 40 turns and killed away mode.
+          const tail = lastText.get(id) ?? ""
+          lastText.delete(id)
+          if (tail.includes("AWAY: idle")) continue
           if (Date.now() - state.lastPromptAt < cooldownMs) continue
 
           if (state.turns >= maxTurns) {

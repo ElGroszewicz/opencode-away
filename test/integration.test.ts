@@ -17,6 +17,7 @@ function fakeCtx(projectID: string, store: Map<string, unknown>, dir: string, op
   const tools = new Map<string, any>()
   const queue: Array<Record<string, unknown>> = []
   const waiters: Array<(e: Record<string, unknown>) => void> = []
+  const hooks = new Map<string, any>()
 
   const ctx = {
     location: { directory: dir, project: { id: projectID, directory: dir, canonical: dir } },
@@ -37,7 +38,13 @@ function fakeCtx(projectID: string, store: Map<string, unknown>, dir: string, op
       list: async () => ({ data: [{ name: "loop-stop" }] }),
       transform: (fn: any) => fn({ add: (c: any) => commands.set(c.name, c) }),
     },
-    tool: { transform: (fn: any) => fn({ add: (t: any) => tools.set(t.name, t) }) },
+    tool: {
+      transform: (fn: any) => fn({ add: (t: any) => tools.set(t.name, t) }),
+      hook: async (name: string, cb: any) => {
+        hooks.set(name, cb)
+        return { dispose: async () => {} }
+      },
+    },
     event: {
       subscribe: () => ({
         async *[Symbol.asyncIterator]() {
@@ -64,6 +71,7 @@ function fakeCtx(projectID: string, store: Map<string, unknown>, dir: string, op
     synthetics,
     commands,
     tools,
+    hooks,
     push: (e: Record<string, unknown>) => {
       queue.push(e)
       const w = waiters.shift()
@@ -206,6 +214,47 @@ test("integration: a continuation never reaches a session that is not away", asy
   a.push({ id: "evtA", type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(a.prompts.length, afterBack)
+})
+
+test("integration: an idle reply pauses the loop without spending a turn", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
+  const store = new Map<string, unknown>()
+  const a = fakeCtx("projIdle", store, tmp, { cooldownMs: 0, maxTurns: 2 })
+  await (plugin as any).setup(a.ctx)
+  await a.commands.get("away").execute({ sessionID: "ses_idle", prompt: "" })
+  const before = a.prompts.length
+
+  // the turn ended with the sentinel: no continuation, no budget spent
+  a.push({ id: "evt_t1", type: "session.text.ended", data: { sessionID: "ses_idle", text: "Nothing unblocked. AWAY: idle" } })
+  a.push({ id: "evt_e1", type: "session.execution.succeeded", data: { sessionID: "ses_idle" } })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(a.prompts.length, before)
+  assert.equal((await loadState(a.ctx, "ses_idle")).mode, "away")
+  assert.equal((await loadState(a.ctx, "ses_idle")).turns, 0)
+
+  // the sentinel is consumed once: the next event continues normally
+  a.push({ id: "evt_e2", type: "session.execution.succeeded", data: { sessionID: "ses_idle" } })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(a.prompts.length, before + 1)
+  assert.equal((await loadState(a.ctx, "ses_idle")).turns, 1)
+})
+
+test("integration: question is blocked while away and free otherwise", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
+  const store = new Map<string, unknown>()
+  const a = fakeCtx("projQuestion", store, tmp)
+  await (plugin as any).setup(a.ctx)
+  const hook = a.hooks.get("execute.before")
+  assert.ok(hook, "tool execute.before hook must be registered")
+
+  await a.commands.get("away").execute({ sessionID: "ses_q", prompt: "" })
+  await assert.rejects(() => hook({ tool: "question", sessionID: "ses_q" }), /away_defer_question/)
+  // other tools and other sessions are untouched
+  await hook({ tool: "bash", sessionID: "ses_q" })
+  await hook({ tool: "question", sessionID: "ses_other" })
+
+  await a.commands.get("back").execute({ sessionID: "ses_q" })
+  await hook({ tool: "question", sessionID: "ses_q" })
 })
 
 test("integration: /resume loads the handoff into the session it ran in", async () => {
