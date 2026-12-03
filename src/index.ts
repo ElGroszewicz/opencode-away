@@ -14,9 +14,10 @@ import {
   saveHandoff,
   saveState,
   stateFile,
+  tailBullets,
   writeAtomic,
 } from "./state.ts"
-import { writeHandoff } from "./drain.ts"
+import { nextStepOf, writeHandoff } from "./drain.ts"
 import { registerTools } from "./tools.ts"
 
 const AWAY_RULES = `AWAY MODE active. The only rule this mode adds: never stop to wait for the user.
@@ -31,7 +32,7 @@ const CONTINUE = `Continue away mode: take the next unblocked task. If none rema
 const BACK_RULES = `BACK: interactive mode restored.
 - At most 8 lines: what finished, what is blocked.
 - Then at most 3 simple questions inline, each answerable in a few words.
-- Anything larger: list its file path from manual-tasks.md instead of explaining it.`
+- The deferred items are inlined below: summarize them, and open the state files only when the user asks for more detail than the bullets carry.`
 
 const DRAIN_NOTE = `DRAIN: one turn only. Call away_next_step with the exact next action, then stop. No summary, no file edits.`
 
@@ -81,6 +82,11 @@ export default Plugin.define({
       questions: listCount(stateFile(ctx, QUESTIONS_FILE)),
       manualTasks: listCount(stateFile(ctx, MANUAL_FILE)),
     })
+
+    // Inline the deferred bullets, newest last, capped: the agent summarizes
+    // from content instead of being sent to read the files.
+    const deferred = (title: string, file: string) =>
+      `${title} (${listCount(file)} total, newest last):\n${tailBullets(file).join("\n") || "- none"}`
 
     try {
       await registerTools(ctx)
@@ -148,8 +154,7 @@ export default Plugin.define({
             execute: async ({ sessionID }: any) => {
               const state = await loadState(ctx, sessionID)
               await saveState(ctx, sessionID, { ...state, mode: "back" })
-              const c = counts()
-              const brief = `${BACK_RULES}\n\nDeferred: ${c.questions} question(s) in ${stateFile(ctx, QUESTIONS_FILE)}; ${c.manualTasks} manual task(s) in ${stateFile(ctx, MANUAL_FILE)}.`
+              const brief = `${BACK_RULES}\n\n${deferred("Deferred questions", stateFile(ctx, QUESTIONS_FILE))}\n\n${deferred("Manual tasks", stateFile(ctx, MANUAL_FILE))}`
               await ctx.session.prompt({ sessionID, text: brief, delivery: "queue" })
               return { text: "back to interactive mode" }
             },
@@ -192,10 +197,9 @@ export default Plugin.define({
             execute: async ({ sessionID }: any) => {
               const handoff = readIfExists(stateFile(ctx, HANDOFF_FILE))
               if (!handoff) return { text: "no handoff.md: nothing to resume" }
-              const c = counts()
               await ctx.session.prompt({
                 sessionID,
-                text: `Resume work from this handoff. Do not restate it.\n\n${handoff}\nDeferred: ${c.questions} question(s), ${c.manualTasks} manual task(s).`,
+                text: `Resume work from this handoff. Do not restate it.\n\n${handoff}\n${deferred("Deferred questions", stateFile(ctx, QUESTIONS_FILE))}\n\n${deferred("Manual tasks", stateFile(ctx, MANUAL_FILE))}`,
                 delivery: "queue",
               })
               const state = await loadState(ctx, sessionID)
@@ -256,9 +260,14 @@ export default Plugin.define({
             const file = stateFile(ctx, HANDOFF_FILE)
             const text = readIfExists(file)
             if (!text || !text.trim()) continue
+            // the next step inline: the agent acts on the pending handoff
+            // without being sent to read the file
+            const next = nextStepOf(text)
             await ctx.session.synthetic({
               sessionID: id,
-              text: `Pending ${handoff.reason ?? "drain"} handoff at ${file}. Run /resume to load it.`,
+              text: next
+                ? `Pending ${handoff.reason ?? "drain"} handoff. Next: ${next}. Run /resume to load it.`
+                : `Pending ${handoff.reason ?? "drain"} handoff. Run /resume to load it.`,
             })
             // once per drain: every later new session stays silent, /resume is explicit
             await saveHandoff(ctx, { ...handoff, bannerSent: true })

@@ -122,3 +122,10 @@ export function setNextStep(text: string, current: string): string {
   if (!current.includes("## Next")) return current
   return current.replace(/## Next\n(- .*)(\n|$)/, `## Next\n- ${body}\n`)
 }
+
+// The "## Next" bullet of a handoff, or null: the startup banner shows it so the
+// agent acts on the pending handoff without opening the file.
+export function nextStepOf(text: string): string | null {
+  const m = text.match(/## Next\n- (.*)(?:\n|$)/)
+  return m ? m[1].trim() : null
+}

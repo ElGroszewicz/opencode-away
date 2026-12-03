@@ -17,9 +17,10 @@ import {
   saveState,
   stateDir,
   stateKey,
+  tailBullets,
   writeAtomic,
 } from "../src/state.ts"
-import { renderHandoff, setNextStep } from "../src/drain.ts"
+import { nextStepOf, renderHandoff, setNextStep } from "../src/drain.ts"
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-test-"))
 const fakeCtx = (store: Map<string, unknown>) => ({
@@ -93,6 +94,18 @@ test("bullets append with a header and count", () => {
   assert.match(readIfExists(file)!, /^# Deferred questions\n/)
 })
 
+test("tailBullets returns the newest bullets, capped, header excluded", () => {
+  const file = path.join(tmp, "tail.md")
+  writeAtomic(file, "# Deferred questions\n")
+  for (let i = 1; i <= 12; i++) appendBullet(file, "Deferred questions", `q${i}?`)
+  const tail = tailBullets(file, 10)
+  assert.equal(tail.length, 10)
+  assert.match(tail[0], /q3\?$/)
+  assert.match(tail[9], /q12\?$/)
+  assert.ok(tail.every((line) => line.startsWith("- [")))
+  assert.deepEqual(tailBullets(path.join(tmp, "missing.md")), [])
+})
+
 test("handoff is terse and carries branch + dirty files", () => {
   const state = { ...defaultState(), mode: "draining" as const, turns: 7 }
   const text = renderHandoff(
@@ -120,4 +133,9 @@ test("setNextStep replaces only the Next bullet", () => {
   const updated = setNextStep("  run   the\nsuite ", current)
   assert.match(updated, /## Next\n- run the suite\n/)
   assert.match(updated, /## Dirty\n- clean/)
+})
+
+test("nextStepOf reads the Next bullet and tolerates its absence", () => {
+  assert.equal(nextStepOf("---\nx: 1\n---\n\n## Next\n- do the thing\n\n## Dirty\n- clean\n"), "do the thing")
+  assert.equal(nextStepOf("## Dirty\n- clean\n"), null)
 })

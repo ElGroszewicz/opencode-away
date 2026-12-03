@@ -116,3 +116,11 @@ export function listCount(file: string): number {
   if (!text) return 0
   return text.split("\n").filter((line) => line.startsWith("- [")).length
 }
+
+// The last N bullets, newest last: /back and /resume inline these so the agent
+// summarizes from content instead of being pointed at the file.
+export function tailBullets(file: string, limit = 10): string[] {
+  const text = readIfExists(file)
+  if (!text) return []
+  return text.split("\n").filter((line) => line.startsWith("- [")).slice(-limit)
+}
