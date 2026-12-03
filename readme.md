@@ -24,16 +24,16 @@ Global (`~/.config/opencode/opencode.jsonc`):
   "plugins": [
     "opencode-handoff",
     "@bybrawe/opencode-loop",
-    {
-      "package": "file:///C:/Users/noteb/OneDrive/Documentos/Projetos/opencode-away",
-      "options": { "cooldownMs": 3000, "maxTurns": 40, "stopCommand": "loop-stop" }
-    }
+    "github:ElGroszewicz/opencode-away#master"
   ]
 }
 ```
 
-Per project (`.opencode/plugins/away/` — copy `index.ts` + `src/` there; auto-discovered,
-no config entry needed).
+Or from the CLI:
+
+```sh
+opencode plugin add github:ElGroszewicz/opencode-away#master
+```
 
 `options`: `maxTurns` (default 40), `cooldownMs` (default 3000), `stopCommand`
 (default `loop-stop`). There is no scope option: every command applies only to the
@@ -44,9 +44,9 @@ session it was run in.
 | Command | Effect |
 |---|---|
 | `/away` | Away mode on **for this session**: rules injected (`AWAY MODE active…`), blockers go to `away_defer_question`, turn ends only with the literal reply `AWAY: idle`. |
-| `/back` | Interactive mode: clears this session's away flag, queues a ≤8-line debrief + counts of deferred questions and manual tasks. |
+| `/back` | Interactive mode: clears this session's away flag, queues a ≤8-line debrief with the deferred bullets inlined (last 10 per file, newest last, total in the header). |
 | `/drain [--note]` | Freezes this session first (`mode: draining`), then calls the foreign stop command **only if registered** (unknown names make the server start a turn and hang drain), then writes `handoff.md` from `ctx.vcs` + `ctx.worktree` — 0 model turns. `--note` queues one terse turn that calls `away_next_step`. |
-| `/resume` | Queues the handoff content into the session it ran in and clears the pending flag. |
+| `/resume` | Queues the handoff content into the session it ran in, followed by the inlined deferred bullets, and clears the pending flag. |
 
 ## Tools
 
@@ -67,6 +67,9 @@ session it was run in.
   the guard two loops answered one event with two prompts.
 - Files: `~/.config/opencode/away-state/<project-id>/` only — one fixed home,
   nothing is written inside the workspace. All writes are temp-file + `rename`.
+  The files stay the full record; `/back` and `/resume` inline the last 10 bullets
+  of each (`tailBullets`) so the agent summarizes content instead of being handed
+  a path, and reads the file only for detail beyond the cap.
 - `handoff.md` is YAML frontmatter + bullets (< 600 chars), never prose.
 
 ## Continuation loop
@@ -91,7 +94,8 @@ in the same project stays free. The rejection tells the model to use
 
 On `session.created` with a pending handoff, primary sessions only (`parentID`
 absent, and the event's `projectID`/`location` matching this instance's own) get
-one synthetic banner pointing at `handoff.md`; then `/resume` is explicit. The
+one synthetic banner naming the handoff's `## Next` step and pointing at
+`/resume`; then `/resume` is explicit. The
 location check matters: the event bus is not location-scoped, and before it one
 new session collected a banner from every stale plugin instance, each naming its
 own project's handoff.
@@ -128,7 +132,8 @@ files or `GET /api/command --param "location[directory]=<dir>"` as the load chec
 ## Tests
 
 ```
-node --test test/away.test.ts         # 9 tests: atomic write, bullets, handoff, next-step, session scoping
+node --test test/away.test.ts         # 11 tests: atomic write, bullets + tail cap, handoff,
+                                      #   next-step read/write, session scoping
 node --test test/integration.test.ts  # 8 tests: per-session commands, banner gate + once,
                                       #   banner never crosses projects, one continuation per event,
                                       #   no continuation for a non-away session, idle sentinel pauses
