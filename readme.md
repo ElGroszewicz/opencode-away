@@ -7,8 +7,9 @@ pickup (`/resume` + startup banner).
 It is glue only. It does **not** implement a continuation engine (use
 `opencode-loop` / `opencode2-autocontinue` — it will stop them via their stop command
 when draining) and it does **not** re-summarize sessions (use `opencode-handoff`).
-What it adds is the away/back/drain state machine, blocker deferral, and a
-deterministic drain snapshot — all host-side, no model calls.
+What it adds is the away/back/drain state machine, blocker deferral, verbose
+plan capsules, and a deterministic drain snapshot — all host-side, no model
+calls.
 
 ## Requirements
 
@@ -36,8 +37,31 @@ opencode plugin add github:ElGroszewicz/opencode-away#master
 ```
 
 `options`: `maxTurns` (default 40), `cooldownMs` (default 3000), `stopCommand`
-(default `loop-stop`). There is no scope option: every command applies only to the
-session it was run in.
+(default `loop-stop`), and `portability` (default disabled). There is no scope
+option: every command applies only to the session it was run in.
+
+The default `/drain` never commits and never pushes: it writes `handoff.md` and
+stops. That is what keeps the plugin usable in any repository. A project that
+wants drain to preserve WIP and refs on a remote opts in:
+
+```jsonc
+"options": {
+  "portability": {
+    "enabled": true,
+    "commitWip": true,
+    "remote": "origin",
+    "pushRefs": ["refs/heads/wip/*"],
+    "stateBranch": "state"
+  }
+}
+```
+
+`commitWip` commits a dirty tracked worktree on its current branch (a detached
+HEAD is reported and skipped). `pushRefs` expands each glob with
+`git for-each-ref`, skips refs that do not exist, and pushes the rest under the
+same name with a plain `git push` (never force). A configured `stateBranch` that
+does not exist is reported, not created. These options are repository policy,
+not requirements: without them `/drain` behaves exactly as before.
 
 ## Commands
 
@@ -45,7 +69,7 @@ session it was run in.
 |---|---|
 | `/away` | Away mode on **for this session**: rules injected (`AWAY MODE active…`), blockers go to `away_defer_question`, turn ends only with the literal reply `AWAY: idle`. |
 | `/back` | Interactive mode: clears this session's away flag, queues a ≤8-line debrief with the deferred bullets inlined (last 10 per file, newest last, total in the header). |
-| `/drain [--note]` | Freezes this session first (`mode: draining`), then calls the foreign stop command **only if registered** (unknown names make the server start a turn and hang drain), then writes `handoff.md` from `ctx.vcs` + `ctx.worktree` — 0 model turns. `--note` queues one terse turn that calls `away_next_step`. |
+| `/drain [--note]` | Freezes this session first (`mode: draining`), then calls the foreign stop command **only if registered** (unknown names make the server start a turn and hang drain), then writes `handoff.md` from `ctx.vcs` + `ctx.worktree` — 0 model turns. Snapshot only by default; the opt-in `portability` block may then commit WIP and push refs. `--note` queues one terse turn that calls `away_next_step`. |
 | `/resume` | Queues the handoff content into the session it ran in, followed by the inlined deferred bullets, and clears the pending flag. |
 
 ## Tools
@@ -53,6 +77,39 @@ session it was run in.
 - `away_defer_question(question, context?, complexity: simple|manual_task)` → appends to
   `questions.md` or `manual-tasks.md` (atomic append, timestamped bullet).
 - `away_next_step(next)` → rewrites the `## Next` bullet of `handoff.md`.
+- `away_plan_save(id?, title, stream, body, status?, base?, scope?, overwrite?)` →
+  writes a plan capsule under `plans/`. Refuses to replace an existing capsule
+  unless `overwrite: true`.
+- `away_plan_load(id)` → returns the capsule verbatim.
+- `away_plan_list(stream?, status?)` → newest first; `status=ready` is the
+  dispatchable queue.
+- `away_plan_append(id, section?, text)` → appends one timestamped line under a
+  section, default `## Execution log`.
+- `away_plan_status(id, status)` → moves `draft|ready|active|blocked|done` and
+  refreshes `updated`; body untouched.
+
+## Plan capsules
+
+A plan capsule is the verbose handoff between a planning session and an
+executing one. It is deliberately not a summary: the planner writes goal,
+non-goals, constraints, decisions, rejected alternatives, file map, ordered
+steps, verification and open questions, and the executor reads the whole file
+before touching code. Compressing that into a prompt is what loses context.
+
+Capsules live at
+`~/.config/opencode/away-state/<project-id>/plans/<id>.md`, beside `handoff.md`,
+never inside the workspace. Frontmatter is `id`, `title`, `stream`, `status`,
+`base`, `scope`, `updated`; the body is free markdown. `status=ready` is the
+dispatchable queue, `active` is being executed, `blocked` carries its reason in
+the execution log, and `done` leaves the queue.
+
+The planner owns the body. A worker appends only to the execution log, then
+moves the status. A respawned session lists ready capsules, loads one in full,
+executes it, appends the commit and gate line, and marks it done — no need to
+carry the plan in a conversation.
+
+To survive a lost machine, point `XDG_CONFIG_HOME` at a synced directory: the
+whole `away-state` tree moves with it. The plugin itself never pushes plans.
 
 ## State
 
@@ -71,6 +128,8 @@ session it was run in.
   of each (`tailBullets`) so the agent summarizes content instead of being handed
   a path, and reads the file only for detail beyond the cap.
 - `handoff.md` is YAML frontmatter + bullets (< 600 chars), never prose.
+  Long-lived plans are `plans/<id>.md` capsules, read and written only through
+  the `away_plan_*` tools.
 
 ## Continuation loop
 
@@ -132,12 +191,15 @@ files or `GET /api/command --param "location[directory]=<dir>"` as the load chec
 ## Tests
 
 ```
-node --test test/away.test.ts         # 11 tests: atomic write, bullets + tail cap, handoff,
+npm test                              # 26 tests
+node --test test/away.test.ts         # 11: atomic write, bullets + tail cap, handoff,
                                       #   next-step read/write, session scoping
-node --test test/integration.test.ts  # 8 tests: per-session commands, banner gate + once,
+node --test test/integration.test.ts  # 8: per-session commands, banner gate + once,
                                       #   banner never crosses projects, one continuation per event,
                                       #   no continuation for a non-away session, idle sentinel pauses
                                       #   without spending a turn, question blocked while away, /resume
+node --test test/plans.test.ts        # 3: capsule id/path, save/load/list/append, overwrite guard
+node --test test/portability.test.ts  # 4: default no-op, WIP commit, push existing refs, missing state branch
 ```
 
 ## Known limits
@@ -151,3 +213,9 @@ node --test test/integration.test.ts  # 8 tests: per-session commands, banner ga
 - `shortcut: the away rules forbid nothing about dispatch, so two away sessions in
   one project both continue independently — that is intended, the state is
   per-session. Upgrade: none needed unless a project wants one driver session.
+- `shortcut: opt-in commitWip runs git add -A, so an untracked file that is not
+  gitignored is committed too. Keep secrets in ignored paths before enabling it.
+  Upgrade: an explicit pathspec option.
+- `shortcut: plan capsules live outside the workspace and are never pushed by the
+  plugin, so they survive sessions but not a lost machine. Set XDG_CONFIG_HOME to
+  a synced directory, or export them yourself. Upgrade: a portability export.

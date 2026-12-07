@@ -18,6 +18,7 @@ import {
   writeAtomic,
 } from "./state.ts"
 import { nextStepOf, writeHandoff } from "./drain.ts"
+import { portableDrain, type PortabilityOptions } from "./portability.ts"
 import { registerTools } from "./tools.ts"
 
 const AWAY_RULES = `AWAY MODE active. The only rule this mode adds: never stop to wait for the user.
@@ -47,6 +48,7 @@ interface Options {
   maxTurns?: number
   cooldownMs?: number
   stopCommand?: string
+  portability?: PortabilityOptions
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -182,11 +184,27 @@ export default Plugin.define({
               const { path, snap } = await writeHandoff(ctx, frozen, "drain", counts())
               await saveHandoff(ctx, { pending: true, reason: "drain", bannerSent: false })
 
+              // Opt-in only: a default /drain never commits or pushes. The
+              // portability block is for repos that have wip/state refs and a
+              // remote; other projects keep the plain snapshot.
+              let portable: string[] = []
+              try {
+                portable = portableDrain(
+                  ctx.location?.directory ?? process.cwd(),
+                  snap.dirty.length > 0,
+                  opts.portability ?? {},
+                )
+              } catch (e) {
+                portable = [`portability failed: ${e instanceof Error ? e.message : String(e)}`]
+              }
+
               if (/--note/.test(String(prompt ?? ""))) {
                 await ctx.session.prompt({ sessionID, text: DRAIN_NOTE, delivery: "queue" })
               }
               return {
-                text: `drained: ${snap.dirty.length} dirty file(s), branch ${snap.branch}, handoff ${path}`,
+                text: `drained: ${snap.dirty.length} dirty file(s), branch ${snap.branch}, handoff ${path}${
+                  portable.length ? `; ${portable.join("; ")}` : ""
+                }`,
               }
             },
           })

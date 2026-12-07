@@ -97,6 +97,13 @@ test("integration: commands touch only the session they ran in", async () => {
   await (plugin as any).setup(a.ctx)
   assert.ok(a.commands.has("away") && a.commands.has("drain") && a.commands.has("resume"))
   assert.ok(a.tools.has("away_defer_question") && a.tools.has("away_next_step"))
+  assert.ok(
+    a.tools.has("away_plan_save") &&
+      a.tools.has("away_plan_load") &&
+      a.tools.has("away_plan_list") &&
+      a.tools.has("away_plan_append") &&
+      a.tools.has("away_plan_status"),
+  )
 
   // two sessions of the same project may both be away: no shared row to fight over
   await a.commands.get("away").execute({ sessionID: "ses_a", prompt: "" })
