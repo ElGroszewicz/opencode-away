@@ -56,8 +56,9 @@ wants drain to preserve WIP and refs on a remote opts in:
 }
 ```
 
-`commitWip` commits a dirty tracked worktree on its current branch (a detached
-HEAD is reported and skipped). `pushRefs` expands each glob with
+`commitWip` stages the whole worktree with `git add -A` and commits it on its
+current branch (a detached HEAD is reported and skipped); untracked files that
+are not ignored are included. `pushRefs` expands each glob with
 `git for-each-ref`, skips refs that do not exist, and pushes the rest under the
 same name with a plain `git push` (never force). A configured `stateBranch` that
 does not exist is reported, not created. These options are repository policy,
