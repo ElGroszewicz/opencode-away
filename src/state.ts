@@ -11,6 +11,10 @@ export interface AwayState {
   since: number
   turns: number
   lastPromptAt: number
+  // The location that ran /away. ctx.storage is one global kv and the event bus
+  // is not location-scoped, so without this every booted location continues
+  // every away session. Absent on rows written before the field existed.
+  owner?: { projectID: string; directory: string }
 }
 
 // The one project-level fact: a drained handoff waits to be resumed, and the

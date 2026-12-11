@@ -189,18 +189,18 @@ test("integration: one continuation per event, not one per loop instance", async
   const a = fakeCtx("projDedupe", store, tmp, { cooldownMs: 0 })
   await (plugin as any).setup(a.ctx)
   await a.commands.get("away").execute({ sessionID: "ses_a", prompt: "" })
-  const before = a.prompts.length
+  const before = a.synthetics.length
 
   // the same event delivered twice (a reload leaves the old loop subscribed)
   a.push({ id: "evt1", type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
   a.push({ id: "evt1", type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
-  await new Promise((r) => setTimeout(r, 20))
-  assert.equal(a.prompts.length, before + 1)
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(a.synthetics.length, before + 1)
 
   // a genuinely new event continues
   a.push({ id: "evt2", type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
-  await new Promise((r) => setTimeout(r, 20))
-  assert.equal(a.prompts.length, before + 2)
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(a.synthetics.length, before + 2)
 })
 
 test("integration: a continuation never reaches a session that is not away", async () => {
@@ -211,19 +211,19 @@ test("integration: a continuation never reaches a session that is not away", asy
 
   // ses_a is away, ses_b never ran /away: its event must not continue anything
   await a.commands.get("away").execute({ sessionID: "ses_a", prompt: "" })
-  const before = a.prompts.length
+  const before = a.synthetics.length
   a.push({ id: "evtB", type: "session.execution.succeeded", data: { sessionID: "ses_b" } })
   await new Promise((r) => setTimeout(r, 20))
-  assert.equal(a.prompts.length, before)
+  assert.equal(a.synthetics.length, before)
   assert.equal((await loadState(a.ctx, "ses_b")).mode, "idle")
 
   // /back in ses_a stops its own loop and nothing else
   await a.commands.get("back").execute({ sessionID: "ses_a" })
   assert.equal((await loadState(a.ctx, "ses_a")).mode, "back")
-  const afterBack = a.prompts.length
+  const afterBack = a.synthetics.length
   a.push({ id: "evtA", type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
   await new Promise((r) => setTimeout(r, 20))
-  assert.equal(a.prompts.length, afterBack)
+  assert.equal(a.synthetics.length, afterBack)
 })
 
 test("integration: an idle reply pauses the loop without spending a turn", async () => {
@@ -232,20 +232,20 @@ test("integration: an idle reply pauses the loop without spending a turn", async
   const a = fakeCtx("projIdle", store, tmp, { cooldownMs: 0, maxTurns: 2 })
   await (plugin as any).setup(a.ctx)
   await a.commands.get("away").execute({ sessionID: "ses_idle", prompt: "" })
-  const before = a.prompts.length
+  const before = a.synthetics.length
 
   // the turn ended with the sentinel: no continuation, no budget spent
   a.push({ id: "evt_t1", type: "session.text.ended", data: { sessionID: "ses_idle", text: "Nothing unblocked. AWAY: idle" } })
   a.push({ id: "evt_e1", type: "session.execution.succeeded", data: { sessionID: "ses_idle" } })
   await new Promise((r) => setTimeout(r, 20))
-  assert.equal(a.prompts.length, before)
+  assert.equal(a.synthetics.length, before)
   assert.equal((await loadState(a.ctx, "ses_idle")).mode, "away")
   assert.equal((await loadState(a.ctx, "ses_idle")).turns, 0)
 
   // the sentinel is consumed once: the next event continues normally
   a.push({ id: "evt_e2", type: "session.execution.succeeded", data: { sessionID: "ses_idle" } })
-  await new Promise((r) => setTimeout(r, 20))
-  assert.equal(a.prompts.length, before + 1)
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(a.synthetics.length, before + 1)
   assert.equal((await loadState(a.ctx, "ses_idle")).turns, 1)
 })
 
@@ -275,6 +275,68 @@ test("integration: question is blocked while away and free otherwise", async () 
   await hook({ tool: "question", sessionID: "ses_child" })
 })
 
+test("integration: a second location never continues another location's away session", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
+  const store = new Map<string, unknown>()
+  // one global kv, two booted locations: both hear every event, exactly like
+  // the real bus, which is not location-scoped
+  const a = fakeCtx("projOwnerA", store, tmp, { cooldownMs: 0 })
+  const b = fakeCtx("projOwnerB", store, tmp, { cooldownMs: 0 })
+  await (plugin as any).setup(a.ctx)
+  await (plugin as any).setup(b.ctx)
+  await a.commands.get("away").execute({ sessionID: "ses_owner", prompt: "" })
+  // /away itself queues the rules message in the owning location
+  const base = a.synthetics.length
+  const bus = (e: Record<string, unknown>) => {
+    a.push(e)
+    b.push(e)
+  }
+
+  // one event, one continuation: the owner answers it, the other location refuses
+  bus({ id: "evt_o1", type: "session.execution.succeeded", data: { sessionID: "ses_owner" } })
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(a.synthetics.length, base + 1)
+  assert.equal(b.synthetics.length, 0)
+
+  // a second event behaves the same: still exactly one injection
+  bus({ id: "evt_o2", type: "session.execution.succeeded", data: { sessionID: "ses_owner" } })
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(a.synthetics.length, base + 2)
+  assert.equal(b.synthetics.length, 0)
+})
+
+test("integration: a late AWAY: idle still pauses the loop", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
+  const store = new Map<string, unknown>()
+  const a = fakeCtx("projLate", store, tmp, { cooldownMs: 0 })
+  await (plugin as any).setup(a.ctx)
+  await a.commands.get("away").execute({ sessionID: "ses_late", prompt: "" })
+  // /away itself queues the rules message: baseline past it
+  const before = a.synthetics.length
+
+  // the text event lands after the execution event: the continuation is
+  // deferred, and the sentinel that arrives in the meantime stops it
+  a.push({ id: "evt_l1", type: "session.execution.succeeded", data: { sessionID: "ses_late" } })
+  a.push({ id: "evt_l2", type: "session.text.ended", data: { sessionID: "ses_late", text: "Nothing unblocked. AWAY: idle" } })
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(a.synthetics.length, before)
+  assert.equal((await loadState(a.ctx, "ses_late")).mode, "away")
+  assert.equal((await loadState(a.ctx, "ses_late")).turns, 0)
+
+  // a turn with real text continues, and the spacing-less sentinel also pauses
+  a.push({ id: "evt_l3", type: "session.text.ended", data: { sessionID: "ses_late", text: "Dispatched the fence audit." } })
+  a.push({ id: "evt_l4", type: "session.execution.succeeded", data: { sessionID: "ses_late" } })
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(a.synthetics.length, before + 1)
+  assert.equal((await loadState(a.ctx, "ses_late")).turns, 1)
+
+  a.push({ id: "evt_l5", type: "session.text.ended", data: { sessionID: "ses_late", text: "AWAY:idle" } })
+  a.push({ id: "evt_l6", type: "session.execution.succeeded", data: { sessionID: "ses_late" } })
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(a.synthetics.length, before + 1)
+  assert.equal((await loadState(a.ctx, "ses_late")).turns, 1)
+})
+
 test("integration: /resume loads the handoff into the session it ran in", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
   const store = new Map<string, unknown>()
@@ -290,8 +352,8 @@ test("integration: /resume loads the handoff into the session it ran in", async 
   await a.commands.get("away").execute({ sessionID: "ses_r", prompt: "" })
   const ok = await a.commands.get("resume").execute({ sessionID: "ses_r" })
   assert.match(ok.text, /handoff loaded/)
-  assert.match(a.prompts.at(-1)!.text, /do the thing/)
-  assert.equal(a.prompts.at(-1)!.sessionID, "ses_r")
+  assert.match(a.synthetics.at(-1)!.text, /do the thing/)
+  assert.equal(a.synthetics.at(-1)!.sessionID, "ses_r")
   assert.equal((await loadState(a.ctx, "ses_r")).mode, "back")
   assert.deepEqual(await loadHandoff(a.ctx), { pending: false, reason: null, bannerSent: false })
   fs.rmSync(dir, { recursive: true, force: true })

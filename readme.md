@@ -109,6 +109,12 @@ moves the status. A respawned session lists ready capsules, loads one in full,
 executes it, appends the commit and gate line, and marks it done — no need to
 carry the plan in a conversation.
 
+When DCP (`opencode-dynamic-context-pruning`) is loaded, a blocked multi-step
+task can also be pruned from the live context: save the capsule first, keep its
+status `blocked`, then compress the task's message range with a one-line
+summary that only points at the plan id. The capsule is the authoritative
+record; the compressed block is just the pointer.
+
 To survive a lost machine, point `XDG_CONFIG_HOME` at a synced directory: the
 whole `away-state` tree moves with it. The plugin itself never pushes plans.
 
@@ -144,6 +150,20 @@ continued and costs no turn, so a wait on running gates pauses the loop instead 
 burning the budget (one pre-fix wait burned 30 of 40 turns in 7 minutes). The
 subscription carries an AbortSignal aborted by setup's cleanup, so a reload kills the
 old loop instead of leaving it running beside the new one.
+
+Two races this design survived, both measured on a live session:
+
+- `session.text.ended` lands a few ms **after** `session.execution.succeeded`
+  (0.11s and 0.26s), so reading the tail immediately injected on a guess and one
+  idle turn in two burned its budget. The continuation is therefore deferred 300ms
+  when no text is recorded yet, and the retry falls through — a turn that emits no
+  text at all still continues, as it always did.
+- The event bus is not location-scoped and `ctx.storage` is one global kv, so a
+  plugin instance booted in another project heard the same event and injected a
+  second CONTINUE. The away row now carries `owner: {projectID, directory}` and a
+  location that does not own the row stays silent, so one event still produces
+  exactly one continuation. Rows written before the field carry no owner and are
+  allowed through.
 
 While a session is away — or has an away ancestor — `ctx.tool.hook("execute.before")`
 rejects any `question` call: it blocks the session until answered, and no event fires
@@ -195,10 +215,12 @@ files or `GET /api/command --param "location[directory]=<dir>"` as the load chec
 npm test                              # 26 tests
 node --test test/away.test.ts         # 11: atomic write, bullets + tail cap, handoff,
                                       #   next-step read/write, session scoping
-node --test test/integration.test.ts  # 8: per-session commands, banner gate + once,
+node --test test/integration.test.ts  # 10: per-session commands, banner gate + once,
                                       #   banner never crosses projects, one continuation per event,
                                       #   no continuation for a non-away session, idle sentinel pauses
-                                      #   without spending a turn, question blocked while away, /resume
+                                      #   without spending a turn, question blocked while away,
+                                      #   a second location never continues a foreign away session,
+                                      #   a late AWAY: idle still pauses, /resume
 node --test test/plans.test.ts        # 3: capsule id/path, save/load/list/append, overwrite guard
 node --test test/portability.test.ts  # 4: default no-op, WIP commit, push existing refs, missing state branch
 ```

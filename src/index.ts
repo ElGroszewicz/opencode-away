@@ -6,6 +6,7 @@ import {
   HANDOFF_FILE,
   MANUAL_FILE,
   QUESTIONS_FILE,
+  type AwayState,
   lastEventKey,
   listCount,
   loadHandoff,
@@ -24,6 +25,7 @@ import { registerTools } from "./tools.ts"
 const AWAY_RULES = `AWAY MODE active. The only rule this mode adds: never stop to wait for the user.
 - Unblocked task? Do it. Do not ask, do not confirm plans, do not request permission.
 - Blocker, ambiguity, product decision, manual QA, missing secret? Call away_defer_question (complexity "simple" or "manual_task") and take the next unblocked task.
+- If that blocker cuts off a multi-step task, first save its full resumable context with away_plan_save (status "blocked"). The task is then closed for context even while blocked: if a compress tool is available, compress its message range with a one-line summary pointing at the plan id, then defer the blocker.
 - End a turn only when no unblocked task remains; then reply exactly: AWAY: idle
 - Never call the question tool: it blocks the session. Call away_defer_question instead.
 - Everything else follows the project contract: this mode changes only when you stop for the user.`
@@ -32,8 +34,8 @@ const CONTINUE = `Continue away mode: take the next unblocked task. If none rema
 
 const BACK_RULES = `BACK: interactive mode restored.
 - At most 8 lines: what finished, what is blocked.
-- Then at most 3 simple questions inline, each answerable in a few words.
-- The deferred items are inlined below: summarize them, and open the state files only when the user asks for more detail than the bullets carry.`
+- Then ask the deferred questions with the question tool, one entry per decision. Carry the context (what it is, why it blocks, what you tried) in exactly one place — the question text or the option labels — never both, and never repeated across options. Never compress a question to bare words.
+- The deferred items are inlined below: use them as the source for those questions; open the state files only when you need more detail than the bullets carry.`
 
 const DRAIN_NOTE = `DRAIN: one turn only. Call away_next_step with the exact next action, then stop. No summary, no file edits.`
 
@@ -144,20 +146,26 @@ export default Plugin.define({
                 since: Date.now(),
                 turns: 0,
                 lastPromptAt: Date.now(),
+                // stamped so another location's plugin instance never continues
+                // this session: the state lives in one global kv
+                owner: {
+                  projectID: ctx.location?.project?.id ?? "",
+                  directory: ctx.location?.directory ?? "",
+                },
               })
-              await ctx.session.prompt({ sessionID, text: AWAY_RULES, delivery: "queue" })
+              await ctx.session.synthetic({ sessionID, text: AWAY_RULES, description: "away mode rules", delivery: "queue" })
               return { text: "away mode on (this session)" }
             },
           })
 
           editor.add({
             name: "back",
-            description: "Return this session to interactive mode with a short debrief and ranked questions.",
+            description: "Return this session to interactive mode: short debrief, then the deferred questions asked with the question tool.",
             execute: async ({ sessionID }: any) => {
               const state = await loadState(ctx, sessionID)
               await saveState(ctx, sessionID, { ...state, mode: "back" })
               const brief = `${BACK_RULES}\n\n${deferred("Deferred questions", stateFile(ctx, QUESTIONS_FILE))}\n\n${deferred("Manual tasks", stateFile(ctx, MANUAL_FILE))}`
-              await ctx.session.prompt({ sessionID, text: brief, delivery: "queue" })
+              await ctx.session.synthetic({ sessionID, text: brief, description: "back to interactive mode", delivery: "queue" })
               return { text: "back to interactive mode" }
             },
           })
@@ -199,7 +207,7 @@ export default Plugin.define({
               }
 
               if (/--note/.test(String(prompt ?? ""))) {
-                await ctx.session.prompt({ sessionID, text: DRAIN_NOTE, delivery: "queue" })
+                await ctx.session.synthetic({ sessionID, text: DRAIN_NOTE, description: "drain note", delivery: "queue" })
               }
               return {
                 text: `drained: ${snap.dirty.length} dirty file(s), branch ${snap.branch}, handoff ${path}${
@@ -215,9 +223,10 @@ export default Plugin.define({
             execute: async ({ sessionID }: any) => {
               const handoff = readIfExists(stateFile(ctx, HANDOFF_FILE))
               if (!handoff) return { text: "no handoff.md: nothing to resume" }
-              await ctx.session.prompt({
+              await ctx.session.synthetic({
                 sessionID,
                 text: `Resume work from this handoff. Do not restate it.\n\n${handoff}\n${deferred("Deferred questions", stateFile(ctx, QUESTIONS_FILE))}\n\n${deferred("Manual tasks", stateFile(ctx, MANUAL_FILE))}`,
+                description: "resume handoff",
                 delivery: "queue",
               })
               const state = await loadState(ctx, sessionID)
@@ -238,6 +247,60 @@ export default Plugin.define({
     const abort = new AbortController()
     // last assistant text per session: the AWAY: idle sentinel is a reply, not an event
     const lastText = new Map<string, string>()
+
+    // The away row names the location that ran /away. ctx.storage is one global
+    // kv and the event bus is not location-scoped, so a plugin instance booted
+    // in another project sees the same event and the same away row: without
+    // this check two locations inject two CONTINUEs for one turn. A row with no
+    // owner (written before the field) is allowed through.
+    const owns = (state: AwayState) => {
+      const own = ctx.location ?? {}
+      if (state.owner?.projectID && own.project?.id && state.owner.projectID !== own.project.id) return false
+      if (state.owner?.directory && own.directory && state.owner.directory !== own.directory) return false
+      return true
+    }
+
+    const continueSession = async (id: string, retried = false) => {
+      const state = await loadState(ctx, id)
+      // scoped by the key: only the session that ran /away has an away row
+      if (state.mode !== "away") {
+        lastText.delete(id)
+        return
+      }
+      if (!owns(state)) return
+      const tail = lastText.get(id) ?? ""
+      trace(`cont ${id} retried=${retried} tail=${JSON.stringify(tail.slice(0, 40))}`)
+      // session.text.ended lands a few ms AFTER session.execution.succeeded
+      // (measured: 0.11s and 0.26s), so reading the tail immediately injects on
+      // a guess and one idle turn in two burned its budget that way. Wait once
+      // for the text to arrive, then decide. A turn that emits no text at all
+      // falls through on the retry and continues, as it always did.
+      if (!tail && !retried) {
+        setTimeout(() => void continueSession(id, true).catch(() => {}), 300)
+        return
+      }
+      lastText.delete(id)
+      // the model said "nothing unblocked": pausing costs nothing, and the
+      // next background result wakes it again. Without this, one 7-minute
+      // wait on running gates burned 30 of 40 turns and killed away mode.
+      if (/AWAY:\s*idle/.test(tail)) {
+        trace(`idle ${id}`)
+        return
+      }
+      if (Date.now() - state.lastPromptAt < cooldownMs) return
+
+      if (state.turns >= maxTurns) {
+        await saveState(ctx, id, { ...state, mode: "back" })
+        await ctx.session.synthetic({
+          sessionID: id,
+          text: `Away budget exhausted (${maxTurns} turns). Run /back.`,
+        })
+        return
+      }
+
+      await saveState(ctx, id, { ...state, turns: state.turns + 1, lastPromptAt: Date.now() })
+      await ctx.session.synthetic({ sessionID: id, text: CONTINUE, description: "away continuation", delivery: "queue" })
+    }
     const loop = async () => {
       for await (const event of ctx.event.subscribe({
         types: ["session.execution.succeeded", "session.created", "session.text.ended"],
@@ -292,29 +355,9 @@ export default Plugin.define({
             continue
           }
 
-          // continuation is scoped by the key: only the session that ran /away
-          // has an away row, so no other session can be continued by this event
-          const state = await loadState(ctx, id)
-          if (state.mode !== "away") continue
-          // the model said "nothing unblocked": pausing costs nothing, and the
-          // next background result wakes it again. Without this, one 7-minute
-          // wait on running gates burned 30 of 40 turns and killed away mode.
-          const tail = lastText.get(id) ?? ""
-          lastText.delete(id)
-          if (tail.includes("AWAY: idle")) continue
-          if (Date.now() - state.lastPromptAt < cooldownMs) continue
-
-          if (state.turns >= maxTurns) {
-            await saveState(ctx, id, { ...state, mode: "back" })
-            await ctx.session.synthetic({
-              sessionID: id,
-              text: `Away budget exhausted (${maxTurns} turns). Run /back.`,
-            })
-            continue
-          }
-
-          await saveState(ctx, id, { ...state, turns: state.turns + 1, lastPromptAt: Date.now() })
-          await ctx.session.prompt({ sessionID: id, text: CONTINUE, delivery: "queue" })
+          // continuation: the sentinel, the owner gate and the budget all live
+          // in continueSession so the deferred re-check runs the same logic
+          await continueSession(id)
         } catch {
           // a failed continuation must never kill the subscription
         }
