@@ -77,6 +77,9 @@ export default Plugin.define({
   id: "opencode-away",
   async setup(ctx: any) {
     trace("setup:start")
+    // which location this instance serves: two instances sharing one kv row is
+    // the duplicate-injection shape, and the owner gate is only as good as this
+    trace(`loc project=${ctx.location?.project?.id ?? "?"} dir=${ctx.location?.directory ?? "?"}`)
     const opts = (ctx.options ?? {}) as Options
     const maxTurns = opts.maxTurns ?? 40
     const cooldownMs = opts.cooldownMs ?? 3000
@@ -260,7 +263,7 @@ export default Plugin.define({
       return true
     }
 
-    const continueSession = async (id: string, retried = false) => {
+    const continueSession = async (id: string, retried = false, ev?: string) => {
       const state = await loadState(ctx, id)
       // scoped by the key: only the session that ran /away has an away row
       if (state.mode !== "away") {
@@ -269,7 +272,7 @@ export default Plugin.define({
       }
       if (!owns(state)) return
       const tail = lastText.get(id) ?? ""
-      trace(`cont ${id} retried=${retried} tail=${JSON.stringify(tail.slice(0, 40))}`)
+      trace(`cont ${id} ev=${ev ?? "?"} retried=${retried} tail=${JSON.stringify(tail.slice(0, 40))}`)
       // session.text.ended lands a few ms AFTER session.execution.succeeded
       // (measured: 0.11s and 0.26s), so reading the tail immediately injects on
       // a guess and one idle turn in two burned its budget that way. Wait once
@@ -357,7 +360,7 @@ export default Plugin.define({
 
           // continuation: the sentinel, the owner gate and the budget all live
           // in continueSession so the deferred re-check runs the same logic
-          await continueSession(id)
+          await continueSession(id, false, event?.id)
         } catch {
           // a failed continuation must never kill the subscription
         }
