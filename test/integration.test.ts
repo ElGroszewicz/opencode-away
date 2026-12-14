@@ -5,7 +5,7 @@ import path from "node:path"
 import test from "node:test"
 
 import plugin from "../src/index.ts"
-import { handoffKey, loadHandoff, loadState, stateKey } from "../src/state.ts"
+import { answersKey, handoffKey, loadHandoff, loadState, stateKey } from "../src/state.ts"
 
 // Drives the real setup() with a fake ctx: proves the command/tool wiring, the
 // per-session state scoping, the location-scoped banner and the event dedupe
@@ -96,7 +96,9 @@ test("integration: commands touch only the session they ran in", async () => {
 
   await (plugin as any).setup(a.ctx)
   assert.ok(a.commands.has("away") && a.commands.has("drain") && a.commands.has("resume"))
+  assert.ok(a.commands.has("sideback"))
   assert.ok(a.tools.has("away_defer_question") && a.tools.has("away_next_step"))
+  assert.ok(a.tools.has("away_answer"))
   assert.ok(
     a.tools.has("away_plan_save") &&
       a.tools.has("away_plan_load") &&
@@ -335,6 +337,97 @@ test("integration: a late AWAY: idle still pauses the loop", async () => {
   await new Promise((r) => setTimeout(r, 400))
   assert.equal(a.synthetics.length, before + 1)
   assert.equal((await loadState(a.ctx, "ses_late")).turns, 1)
+})
+
+test("integration: /sideback collects answers and never moves the away session", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
+  const store = new Map<string, unknown>()
+  const a = fakeCtx("projSide", store, tmp, { cooldownMs: 0 })
+
+  await (plugin as any).setup(a.ctx)
+  await a.commands.get("away").execute({ sessionID: "ses_main", prompt: "" })
+  const beforeAway = a.synthetics.length
+
+  // the parallel session runs /sideback: the main session stays away
+  await a.commands.get("sideback").execute({ sessionID: "ses_side", prompt: "" })
+  assert.equal((await loadState(a.ctx, "ses_main")).mode, "away")
+  assert.equal((await loadState(a.ctx, "ses_side")).mode, "idle")
+
+  // the brief went to the parallel session, and the away session heard nothing
+  const brief = a.synthetics.at(-1)
+  assert.equal(brief?.sessionID, "ses_side")
+  assert.match(brief?.text ?? "", /SIDE re-engagement/)
+  assert.match(brief?.text ?? "", /Deferred questions/)
+  assert.equal(a.synthetics.length, beforeAway + 1)
+
+  // the side session asks, then queues the answer
+  await a.tools.get("away_answer").execute({ question: "close the batch now?", answer: "dispatch R130 first" })
+  const queued = (await a.ctx.storage.get(answersKey(a.ctx))) as any[]
+  assert.equal(queued.length, 1)
+  assert.equal(queued[0].answer, "dispatch R130 first")
+
+  // the main session's next continuation delivers it, once
+  a.push({ id: "evt-side-1", type: "session.execution.succeeded", data: { sessionID: "ses_main" } })
+  await new Promise((r) => setTimeout(r, 350))
+  const delivered = a.synthetics.at(-1)
+  assert.equal(delivered?.sessionID, "ses_main")
+  assert.match(delivered?.text ?? "", /User answered while you were away/)
+  assert.match(delivered?.text ?? "", /dispatch R130 first/)
+  assert.equal((await loadState(a.ctx, "ses_main")).turns, 1)
+  assert.equal(((await a.ctx.storage.get(answersKey(a.ctx))) as any[]).length, 0)
+
+  // the next turn is a plain continuation: nothing repeats
+  const after = a.synthetics.length
+  a.push({ id: "evt-side-2", type: "session.execution.succeeded", data: { sessionID: "ses_main" } })
+  await new Promise((r) => setTimeout(r, 350))
+  assert.equal(a.synthetics.length, after + 1)
+  assert.doesNotMatch(a.synthetics.at(-1)?.text ?? "", /User answered/)
+})
+
+test("integration: a side answer wakes a session that just said AWAY: idle", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
+  const store = new Map<string, unknown>()
+  const a = fakeCtx("projSideIdle", store, tmp, { cooldownMs: 0 })
+  await (plugin as any).setup(a.ctx)
+  await a.commands.get("away").execute({ sessionID: "ses_main", prompt: "" })
+
+  // the turn ends with the sentinel: paused, no injection
+  a.push({ id: "evt-si-t1", type: "session.text.ended", data: { sessionID: "ses_main", text: "Nothing unblocked. AWAY: idle" } })
+  a.push({ id: "evt-si-e1", type: "session.execution.succeeded", data: { sessionID: "ses_main" } })
+  await new Promise((r) => setTimeout(r, 20))
+  const paused = a.synthetics.length
+
+  // an answer arrives while it is paused, then a new turn lands
+  await a.tools.get("away_answer").execute({ question: "ratify the contract change?", answer: "ratify" })
+  a.push({ id: "evt-si-t2", type: "session.text.ended", data: { sessionID: "ses_main", text: "Nothing unblocked. AWAY: idle" } })
+  a.push({ id: "evt-si-e2", type: "session.execution.succeeded", data: { sessionID: "ses_main" } })
+  await new Promise((r) => setTimeout(r, 350))
+  assert.equal(a.synthetics.length, paused + 1)
+  assert.match(a.synthetics.at(-1)?.text ?? "", /ratify/)
+  assert.equal((await loadState(a.ctx, "ses_main")).mode, "away")
+})
+
+test("integration: /back and /resume inline pending answers", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "away-it-"))
+  const store = new Map<string, unknown>()
+  const a = fakeCtx("projSideBack", store, tmp)
+  await (plugin as any).setup(a.ctx)
+  await a.commands.get("away").execute({ sessionID: "ses_main", prompt: "" })
+  await a.tools.get("away_answer").execute({ question: "kill the codex sessions?", answer: "already dead" })
+
+  await a.commands.get("back").execute({ sessionID: "ses_main" })
+  const backTexts = a.synthetics.map((s) => s.text).join("\n")
+  assert.match(backTexts, /User answered while you were away/)
+  assert.match(backTexts, /already dead/)
+  assert.equal(((await a.ctx.storage.get(answersKey(a.ctx))) as any[]).length, 0)
+
+  // a fresh answer survives to /resume
+  await a.tools.get("away_answer").execute({ question: "register the GER samples?", answer: "register" })
+  await a.commands.get("drain").execute({ sessionID: "ses_main", prompt: "" })
+  await a.commands.get("resume").execute({ sessionID: "ses_other", prompt: "" })
+  const resumeText = a.synthetics.at(-1)?.text ?? ""
+  assert.match(resumeText, /register/)
+  assert.equal(((await a.ctx.storage.get(answersKey(a.ctx))) as any[]).length, 0)
 })
 
 test("integration: /resume loads the handoff into the session it ran in", async () => {

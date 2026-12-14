@@ -3,15 +3,19 @@ import os from "node:os"
 import path from "node:path"
 import { Plugin } from "@opencode/plugin"
 import {
+  ANSWERS_FILE,
   HANDOFF_FILE,
   MANUAL_FILE,
   QUESTIONS_FILE,
+  type Answer,
   type AwayState,
   lastEventKey,
   listCount,
+  loadAnswers,
   loadHandoff,
   loadState,
   readIfExists,
+  saveAnswers,
   saveHandoff,
   saveState,
   stateFile,
@@ -38,6 +42,14 @@ const BACK_RULES = `BACK: interactive mode restored.
 - The deferred items are inlined below: use them as the source for those questions; open the state files only when you need more detail than the bullets carry.`
 
 const DRAIN_NOTE = `DRAIN: one turn only. Call away_next_step with the exact next action, then stop. No summary, no file edits.`
+
+// Run in a PARALLEL session while another session of this project stays away.
+// This session is the interactive one, so the question tool works here; the
+// away session keeps working and is never interrupted.
+const SIDEBACK = `SIDE re-engagement: another session of this project is away and keeps working. You are the interactive one.
+- Ask the deferred items with the question tool, one entry per decision. Carry the context (what it is, why it blocks, what you tried) in exactly one place — the question text or the option labels — never both, and never repeated across options. Never compress a question to bare words.
+- After each answer, call away_answer(question, answer) so the away session receives it on its next turn.
+- Do not run /away, /back, /drain or /resume here: they move THIS session's state, never the away one's.`
 
 const TRACE = process.env.AWAY_TRACE ?? path.join(os.tmpdir(), "away-trace.log")
 const trace = (msg: string) => {
@@ -94,6 +106,17 @@ export default Plugin.define({
     // from content instead of being sent to read the files.
     const deferred = (title: string, file: string) =>
       `${title} (${listCount(file)} total, newest last):\n${tailBullets(file).join("\n") || "- none"}`
+
+    const formatAnswers = (answers: Answer[]) =>
+      answers.map((a) => `Q: ${a.question}\nA: ${a.answer}`).join("\n\n")
+
+    // Take the side-channel queue: it is delivered exactly once, wherever the
+    // away session next speaks (a continuation, /back, /resume).
+    const takeAnswers = async (): Promise<Answer[]> => {
+      const answers = await loadAnswers(ctx)
+      if (answers.length) await saveAnswers(ctx, [])
+      return answers
+    }
 
     try {
       await registerTools(ctx)
@@ -168,8 +191,34 @@ export default Plugin.define({
               const state = await loadState(ctx, sessionID)
               await saveState(ctx, sessionID, { ...state, mode: "back" })
               const brief = `${BACK_RULES}\n\n${deferred("Deferred questions", stateFile(ctx, QUESTIONS_FILE))}\n\n${deferred("Manual tasks", stateFile(ctx, MANUAL_FILE))}`
+              const answers = await takeAnswers()
+              if (answers.length) {
+                await ctx.session.synthetic({
+                  sessionID,
+                  text: `User answered while you were away:\n${formatAnswers(answers)}`,
+                  description: "side answers",
+                  delivery: "queue",
+                })
+              }
               await ctx.session.synthetic({ sessionID, text: brief, description: "back to interactive mode", delivery: "queue" })
               return { text: "back to interactive mode" }
+            },
+          })
+
+          editor.add({
+            name: "sideback",
+            description: "Re-engage from a parallel session while another session of this project stays away: ask the deferred items, deliver each answer with away_answer.",
+            execute: async ({ sessionID }: any) => {
+              // deliberately touches NO away state: the other session keeps
+              // running, this one only collects and relays
+              const pending = await loadAnswers(ctx)
+              const brief = `${SIDEBACK}\n\n${deferred("Deferred questions", stateFile(ctx, QUESTIONS_FILE))}\n\n${deferred("Manual tasks", stateFile(ctx, MANUAL_FILE))}${
+                pending.length
+                  ? `\n\nAlready answered, still waiting for the away session (${pending.length}):\n${formatAnswers(pending)}`
+                  : ""
+              }`
+              await ctx.session.synthetic({ sessionID, text: brief, description: "side re-engagement", delivery: "queue" })
+              return { text: "side re-engagement: ask the deferred items, deliver answers with away_answer" }
             },
           })
 
@@ -226,9 +275,12 @@ export default Plugin.define({
             execute: async ({ sessionID }: any) => {
               const handoff = readIfExists(stateFile(ctx, HANDOFF_FILE))
               if (!handoff) return { text: "no handoff.md: nothing to resume" }
+              const answers = await takeAnswers()
               await ctx.session.synthetic({
                 sessionID,
-                text: `Resume work from this handoff. Do not restate it.\n\n${handoff}\n${deferred("Deferred questions", stateFile(ctx, QUESTIONS_FILE))}\n\n${deferred("Manual tasks", stateFile(ctx, MANUAL_FILE))}`,
+                text: `Resume work from this handoff. Do not restate it.\n\n${handoff}\n${deferred("Deferred questions", stateFile(ctx, QUESTIONS_FILE))}\n\n${deferred("Manual tasks", stateFile(ctx, MANUAL_FILE))}${
+                  answers.length ? `\n\nUser answered while you were away:\n${formatAnswers(answers)}` : ""
+                }`,
                 description: "resume handoff",
                 delivery: "queue",
               })
@@ -271,6 +323,21 @@ export default Plugin.define({
         return
       }
       if (!owns(state)) return
+      // a parallel session answered while this one worked: deliver on this
+      // natural continuation, once. An answer is new work, so it outranks the
+      // idle sentinel — an idle turn that follows still delivers it.
+      const answers = await takeAnswers()
+      if (answers.length) {
+        trace(`answers ${id} n=${answers.length}`)
+        await saveState(ctx, id, { ...state, turns: state.turns + 1, lastPromptAt: Date.now() })
+        await ctx.session.synthetic({
+          sessionID: id,
+          text: `${CONTINUE}\n\nUser answered while you were away:\n${formatAnswers(answers)}`,
+          description: "away continuation",
+          delivery: "queue",
+        })
+        return
+      }
       const tail = lastText.get(id) ?? ""
       trace(`cont ${id} ev=${ev ?? "?"} retried=${retried} tail=${JSON.stringify(tail.slice(0, 40))}`)
       // session.text.ended lands a few ms AFTER session.execution.succeeded

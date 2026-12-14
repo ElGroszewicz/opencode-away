@@ -43,6 +43,7 @@ export function lastEventKey(ctx: any): string {
 export const QUESTIONS_FILE = "questions.md"
 export const MANUAL_FILE = "manual-tasks.md"
 export const HANDOFF_FILE = "handoff.md"
+export const ANSWERS_FILE = "answers.md"
 
 export function defaultState(): AwayState {
   return { mode: "idle", since: 0, turns: 0, lastPromptAt: 0 }
@@ -79,6 +80,32 @@ export async function loadHandoff(ctx: any): Promise<HandoffState> {
 
 export function saveHandoff(ctx: any, handoff: HandoffState): Promise<void> {
   return ctx.storage.set(handoffKey(ctx), handoff)
+}
+
+// The side-channel mailbox: an answer collected in a parallel session waits
+// here until the away session's next continuation takes it. Project-level, like
+// the handoff mailbox, because the answering session is a different one.
+export interface Answer {
+  question: string
+  answer: string
+  at: number
+}
+
+export function answersKey(ctx: any): string {
+  return `away:${ctx.location?.project?.id ?? "unknown"}:answers`
+}
+
+export async function loadAnswers(ctx: any): Promise<Answer[]> {
+  try {
+    const saved = await ctx.storage.get(answersKey(ctx))
+    return Array.isArray(saved) ? (saved as Answer[]) : []
+  } catch {
+    return []
+  }
+}
+
+export function saveAnswers(ctx: any, answers: Answer[]): Promise<void> {
+  return ctx.storage.set(answersKey(ctx), answers)
 }
 
 // ~/.config/opencode/away-state/<project-id>/ — one fixed home: no global vs

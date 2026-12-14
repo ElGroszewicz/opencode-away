@@ -70,6 +70,7 @@ not requirements: without them `/drain` behaves exactly as before.
 |---|---|
 | `/away` | Away mode on **for this session**: rules injected (`AWAY MODE active…`), blockers go to `away_defer_question`, turn ends only with the literal reply `AWAY: idle`. |
 | `/back` | Interactive mode: clears this session's away flag, queues a ≤8-line debrief with the deferred bullets inlined (last 10 per file, newest last, total in the header). |
+| `/sideback` | Re-engagement from a **parallel** session while another session of this project stays away: this session asks the deferred items with the question tool and relays each answer with `away_answer`. Touches no away state — the away session keeps working, and is never interrupted. |
 | `/drain [--note]` | Freezes this session first (`mode: draining`), then calls the foreign stop command **only if registered** (unknown names make the server start a turn and hang drain), then writes `handoff.md` from `ctx.vcs` + `ctx.worktree` — 0 model turns. Snapshot only by default; the opt-in `portability` block may then commit WIP and push refs. `--note` queues one terse turn that calls `away_next_step`. |
 | `/resume` | Queues the handoff content into the session it ran in, followed by the inlined deferred bullets, and clears the pending flag. |
 
@@ -129,6 +130,11 @@ whole `away-state` tree moves with it. The plugin itself never pushes plans.
 - One more kv key, `away:<project-id>:lastEvent`, holds the last handled event
   id: a plugin reload leaves the previous instance's loop subscribed, and without
   the guard two loops answered one event with two prompts.
+- Side-answer mailbox (`Answer[]`): `ctx.storage` key `away:<project-id>:answers`
+  — project-level, like the handoff mailbox, because the answering session is a
+  different one. `away_answer` queues; the away session's next continuation,
+  `/back` or `/resume` takes the queue, delivers it inline and clears it. The
+  record itself is `answers.md`, append-only.
 - Files: `~/.config/opencode/away-state/<project-id>/` only — one fixed home,
   nothing is written inside the workspace. All writes are temp-file + `rename`.
   The files stay the full record; `/back` and `/resume` inline the last 10 bullets
@@ -172,6 +178,19 @@ so a subagent cannot stall the away parent waiting on it, while an unrelated ses
 in the same project stays free. The rejection tells the model to use
 `away_defer_question` instead.
 
+## Side re-engagement (`/sideback`)
+
+The away session cannot ask, so a **parallel** session asks for it: run `/sideback`
+there, ask the deferred items with the `question` tool (allowed — that session is not
+away), and call `away_answer(question, answer)` per decision. The away session is
+never interrupted: the answer waits in the project mailbox and rides the away
+session's own next continuation, inlined under "User answered while you were away",
+consumed once. An answer outranks the `AWAY: idle` sentinel — an idle session that
+receives one is woken by its next turn, because an answer is new work. `/back` and
+`/resume` inline and clear the same mailbox, so answers never outlive the away
+session that they were meant for. `/sideback` touches no state: it cannot move
+another session's mode, and the away session keeps its loop.
+
 On `session.created` with a pending handoff, primary sessions only (`parentID`
 absent, and the event's `projectID`/`location` matching this instance's own) get
 one synthetic banner naming the handoff's `## Next` step and pointing at
@@ -212,15 +231,17 @@ files or `GET /api/command --param "location[directory]=<dir>"` as the load chec
 ## Tests
 
 ```
-npm test                              # 26 tests
+npm test                              # 31 tests
 node --test test/away.test.ts         # 11: atomic write, bullets + tail cap, handoff,
                                       #   next-step read/write, session scoping
-node --test test/integration.test.ts  # 10: per-session commands, banner gate + once,
+node --test test/integration.test.ts  # 13: per-session commands, banner gate + once,
                                       #   banner never crosses projects, one continuation per event,
                                       #   no continuation for a non-away session, idle sentinel pauses
                                       #   without spending a turn, question blocked while away,
                                       #   a second location never continues a foreign away session,
-                                      #   a late AWAY: idle still pauses, /resume
+                                      #   a late AWAY: idle still pauses, /sideback relays answers
+                                      #   without moving the away session, an answer wakes an idle
+                                      #   session, /back + /resume inline pending answers, /resume
 node --test test/plans.test.ts        # 3: capsule id/path, save/load/list/append, overwrite guard
 node --test test/portability.test.ts  # 4: default no-op, WIP commit, push existing refs, missing state branch
 ```

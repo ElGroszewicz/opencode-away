@@ -1,9 +1,12 @@
 import {
+  ANSWERS_FILE,
   HANDOFF_FILE,
   MANUAL_FILE,
   QUESTIONS_FILE,
   appendBullet,
+  loadAnswers,
   readIfExists,
+  saveAnswers,
   stateFile,
   writeAtomic,
 } from "./state.ts"
@@ -44,6 +47,36 @@ export function registerTools(ctx: any) {
         const bullet = input.context ? `${input.question} — ${input.context}` : input.question
         appendBullet(target, target.endsWith(MANUAL_FILE) ? "Manual tasks" : "Deferred questions", bullet)
         return { content: [{ type: "text", text: `recorded in ${target}` }] }
+      },
+    })
+
+    // The side channel: a parallel session (never in away mode, so the question
+    // tool works there) collects the user's decision and queues it. The away
+    // session is never interrupted: it takes the queue on its own next
+    // continuation, and the entry is consumed once.
+    editor.add({
+      name: "away_answer",
+      description:
+        "Deliver the user's answer to one deferred question to the away session of this project. It picks the answer up on its next turn; nothing is interrupted.",
+      input: schema(
+        {
+          question: { type: "string", description: "The deferred question, verbatim." },
+          answer: { type: "string", description: "The user's decision, verbatim." },
+        },
+        ["question", "answer"],
+      ),
+      execute: async (input: any) => {
+        const question = String(input.question ?? "").trim()
+        const answer = String(input.answer ?? "").trim()
+        if (!question || !answer) {
+          return { content: [{ type: "text", text: "both question and answer are required" }] }
+        }
+        const queued = await loadAnswers(ctx)
+        await saveAnswers(ctx, [...queued, { question, answer, at: Date.now() }])
+        appendBullet(stateFile(ctx, ANSWERS_FILE), "Answers", `${question} — ${answer}`)
+        return {
+          content: [{ type: "text", text: `answer queued for the away session (${queued.length + 1} pending)` }],
+        }
       },
     })
 
